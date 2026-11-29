@@ -10,7 +10,7 @@ import {
   SCENE_SHOWCASE_IDS,
   STYLES,
   VALID_CONCRETE_CATEGORIES,
-} from '../data/catalog';
+} from '../data/catalog.ts';
 import type {
   ConcreteStyleCategory,
   CreationDraft,
@@ -348,6 +348,7 @@ export function applyUserTemplateToDraft(
       accentColorIds: string[];
       ratio: string;
       topicPrefix?: string;
+      characterAnchor?: string;
     };
   }
 ): CreationDraft {
@@ -355,6 +356,7 @@ export function applyUserTemplateToDraft(
   return {
     kind: template.draft.kind,
     topic: keepTopic ? currentDraft.topic : template.draft.topicPrefix ?? currentDraft.topic,
+    characterAnchor: template.draft.characterAnchor ?? currentDraft.characterAnchor,
     layoutId: template.draft.kind === 'pure-image' ? '' : template.draft.layoutId,
     styleId: template.draft.styleId,
     primaryColorId: template.draft.primaryColorId,
@@ -364,9 +366,58 @@ export function applyUserTemplateToDraft(
 }
 
 /**
+ * Extracts only the genuinely unique, non-redundant directives from `style.skillSystemPrompt`
+ * after removing boilerplate wrappers, hardcoded GS example scenes ("参考场景构图逻辑：..."),
+ * and clauses already present in `style.visualTraitsCn`.
+ * Returns "" for built-in styles whose skillSystemPrompt merely echoes visualTraitsCn,
+ * while preserving 100% of custom admin-configured Skill rules.
+ */
+export function extractUniqueSkillDelta(style?: StyleItem): string {
+  if (!style) return '';
+  const rawSkill = (style.skillSystemPrompt ?? '').trim();
+  if (!rawSkill) return '';
+
+  // Remove boilerplate prefixes, generic filler, and GS hardcoded sample scenes that hijack user topics
+  let cleaned = rawSkill
+    .replace(/^严格遵循\s*[A-Za-z0-9_-]+(?:（[^）]*）|\([^)]*\))?\s*视觉语言[：:]\s*/i, '')
+    .replace(
+      /^按照\s*gemskills\s*风格规范(?:（[^）]*）|\([^)]*\))?\s*执行画面渲染与笔触材质[：:]\s*/i,
+      ''
+    )
+    .replace(/参考场景构图逻辑[：:][\s\S]*$/i, '')
+    .replace(/保持画面呼吸感与统一媒介材质[，,]?\s*切忌退化为[^。]*。?/g, '')
+    .replace(/切忌退化为[^。]*。?/g, '')
+    .trim();
+
+  if (!cleaned) return '';
+
+  const normalizeForCompare = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[\s，,。.、；;：:！!？?（）()【】「」“”"'\-—·]/g, '');
+
+  const normTraits = normalizeForCompare(style.visualTraitsCn ?? '');
+  const normSkill = normalizeForCompare(cleaned);
+  if (!normSkill) return '';
+  if (normTraits && (normTraits.includes(normSkill) || normSkill.includes(normTraits))) {
+    // Strip the overlapping visualTraitsCn prefix/body and keep only any extra custom tail
+    const clauses = cleaned
+      .split(/[。；;\n]+/)
+      .map((c) => c.trim())
+      .filter((c) => {
+        const nc = normalizeForCompare(c);
+        return nc.length >= 4 && !normTraits.includes(nc);
+      });
+    cleaned = clauses.join('；').trim();
+  }
+
+  return cleaned.replace(/^[，,、；;：:\s]+/, '').replace(/[，,、；;：:\s]+$/, '');
+}
+
+/**
  * Deterministic structured prompt builder for all 3 output formats.
- * Respects optional/empty layoutId, styleId, and primaryColorId (auto/freeform)
- * and injects live style Skill rules, scene disciplines, and per-scene Skill overrides.
+ * Respects optional/empty layoutId, styleId, and primaryColorId (auto/freeform),
+ * merges redundant style/Skill blocks into one crisp block, and injects unique Skill overrides & scene rules.
  */
 export function buildStructuredPrompt(
   draft: CreationDraft,
@@ -393,7 +444,10 @@ export function buildStructuredPrompt(
   const ratioLabel = ASPECT_RATIOS.find((r) => r.value === ratio)?.value ?? ratio;
   const topic = (typeof draft.topic === 'string' ? draft.topic.trim() : '') || '温暖日常的生活灵感画面';
   const topicNoTrail = topic.replace(/[。.!！?？]+$/g, '');
+  const characterAnchor =
+    typeof draft.characterAnchor === 'string' ? draft.characterAnchor.trim() : '';
   const sceneOverrideRule = style?.sceneOverrides?.[draft.kind]?.trim() || '';
+  const uniqueSkillDelta = extractUniqueSkillDelta(style);
 
   if (format === 'en_mj') {
     const colorLine = primaryColor
@@ -420,6 +474,9 @@ export function buildStructuredPrompt(
 
     const parts = [
       `Editorial ${purpose.id.replace('-', ' ')} illustration depicting: ${topicNoTrail}.`,
+      characterAnchor
+        ? `Consistent locked character/subject appearance (keep hair, face, outfit, and props strictly identical): ${characterAnchor}.`
+        : '',
       purpose.sceneRuleEn,
       layoutPart,
       stylePart,
@@ -438,7 +495,9 @@ export function buildStructuredPrompt(
       : '【版式构图】自由构图，请根据文案字数与阅读流向自然安排主视觉位置与文字呼吸留白。';
 
     const styleLine = style
-      ? `【纯视觉画风 · ${style.id}】${style.visualTraitsCn}（纯材质与笔触描述，不含任何艺术家真名，适配主流生图平台审核规范）。`
+      ? `【纯视觉画风 · ${style.id}】${style.visualTraitsCn}${
+          uniqueSkillDelta ? `；补充工艺规范：${uniqueSkillDelta}` : ''
+        }（仅套用笔触与色彩媒介，严禁偏离核心画面内容；不含任何艺术家真名，适配主流生图平台审核规范）。`
       : '【纯视觉画风】不限定单一固定画风，结合主题情绪与场景特征自然呈现出具有手绘温度、构图克制且质感细腻的插画画面（不含任何艺术家真名）。';
 
     const colorLine = primaryColor
@@ -458,11 +517,13 @@ export function buildStructuredPrompt(
       : '';
 
     const lines = [
+      `【核心内容（最高优先级）】严格围绕「${topicNoTrail}」绘制具体可见的人物动作、关键物品、空间环境与情绪氛围，不可擅自替换主题。`,
+      characterAnchor
+        ? `【角色与主体外观锁定】${characterAnchor}（全片与多格中保持发型、五官、服饰颜色与配饰完全一致，严禁走样）。`
+        : '',
       `【创作场景】${purpose.label}（建议画幅 ${ratioLabel}）—— ${purpose.sceneRuleCn}`,
-      `【核心内容】围绕「${topicNoTrail}」构建具体的视觉画面与生活细节，让场景元素与情绪自然呼应。`,
       layoutLine,
       styleLine,
-      style?.skillSystemPrompt.trim() ? `【Skill 执行规范】${style.skillSystemPrompt.trim()}` : '',
       sceneOverrideRule ? `【${purpose.label}专属画风规则】${sceneOverrideRule}` : '',
       colorLine,
       negativeLine,
@@ -480,7 +541,9 @@ export function buildStructuredPrompt(
   const styleLine = style
     ? `画风与材质细节（${style.id}）：${style.title}${
         style.referenceArtist ? `（参考气质：${style.referenceArtist}）` : ''
-      }，呈现${style.visualTraitsCn}。`
+      }，呈现${style.visualTraitsCn}${
+        uniqueSkillDelta ? `；补充技法要求：${uniqueSkillDelta}` : ''
+      }（仅用于渲染笔触与纸张色彩质感，画面主体严格以「画面主题与故事内容」为准）。`
     : '画风与材质细节：不指定固定流派，请顺应文案情绪与应用场景，自然呈现出耐看细腻、笔触真实的手绘插画质感。';
 
   const colorLine = primaryColor
@@ -495,9 +558,6 @@ export function buildStructuredPrompt(
         .join(' 与 ')} 作为轻盈点缀。`
     : '色彩搭配：跟随画风与主题意境自然配色（不强行锁定主色），保持整体色调协调耐看与柔和自然光影。';
 
-  const skillRuleLine = style?.skillSystemPrompt.trim()
-    ? `画风 Skill 规范：${style.skillSystemPrompt.trim()}`
-    : '';
   const sceneOverrideLine = sceneOverrideRule
     ? `针对「${purpose.label}」的场景微调规则：${sceneOverrideRule}`
     : '';
@@ -506,11 +566,13 @@ export function buildStructuredPrompt(
     : '';
 
   const lines = [
-    `请创作一幅 ${ratioLabel} 比例的「${purpose.label}」视觉作品。${purpose.sceneRuleCn}`,
-    `画面主题与故事内容：${topicNoTrail}。请将文字中的关键物件、动作与生活场景自然融入构图，让图文彼此呼应、主次分明。`,
+    `画面主题与故事内容（严格忠实绘制）：${topicNoTrail}。请完整呈现其中的关键人物、动作、物品与环境细节，让画面主体一眼清晰、主次分明。`,
+    characterAnchor
+      ? `固定主角/主体外观设定（严禁中途改变发型、五官与服饰配色）：${characterAnchor}。`
+      : '',
+    `创作场景与比例：${ratioLabel} 比例的「${purpose.label}」。${purpose.sceneRuleCn}`,
     layoutLine,
     styleLine,
-    skillRuleLine,
     sceneOverrideLine,
     colorLine,
     negativeLine,

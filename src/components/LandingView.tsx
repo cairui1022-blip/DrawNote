@@ -24,6 +24,7 @@ import {
   pickRandomInspirationStyle,
   rankStylesForGallery,
 } from '../utils/promptEngine';
+import { resolveCatalogImageUrl } from '../utils/imageAssetUrl';
 import { LayoutSchematic, StyleArtwork } from './CatalogArtwork';
 import type { PurposeKind, StyleItem } from '../types';
 
@@ -259,13 +260,13 @@ export function LandingView({
               把想法，画出来。
             </h1>
 
-            <p className="mt-4 max-w-lg text-[15px] leading-[1.7] text-[var(--ink-soft)] sm:mt-5">
+            <p className="mt-4 max-w-lg text-[15px] leading-[1.65] text-[var(--ink-soft)] sm:mt-5">
               收录 <span className="font-tabular font-semibold text-[var(--ink)]">{activeCatalog.length}</span>{' '}
-              种实拍插画与摄影媒介、<span className="font-tabular font-semibold text-[var(--ink)]">{LAYOUTS.length}</span>{' '}
-              套构图版式与 36 组标准色板——按场景与流派自由组合，把一句话变成可直接出图的专业提示词。
+              种画风媒介、<span className="font-tabular font-semibold text-[var(--ink)]">{LAYOUTS.length}</span>{' '}
+              套版式与 36 组色板——一句话生成专业提示词，或直接绘制成片。
             </p>
 
-            <div className="mt-7 flex flex-wrap items-center gap-4">
+            <div className="mt-6 flex flex-wrap items-center gap-4">
               <button
                 type="button"
                 onClick={() => onStartCreation()}
@@ -283,10 +284,10 @@ export function LandingView({
               </a>
             </div>
 
-            <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[13px] text-[var(--muted)] sm:mt-7 sm:text-xs">
-              <span>提示词不限次免费生成</span>
+            <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[13px] text-[var(--muted)] sm:mt-6 sm:text-xs">
+              <span>提示词不限次免费</span>
+              <span>支持站内直出成片</span>
               <span>画面条件均可留空</span>
-              <span>支持个人常用模板</span>
             </div>
           </div>
 
@@ -302,10 +303,12 @@ export function LandingView({
                 aria-label={`查看首屏样张：${heroPlates[0]?.style?.title ?? heroPlates[0].fallbackTitle}`}
                 className="specimen-shadow group absolute left-[2%] top-[2%] z-10 w-[34%] cursor-pointer border border-[var(--border)] bg-[var(--paper)] p-2 text-left transition-transform duration-200 hover:z-40 hover:-translate-y-1"
               >
-                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f4f1ea]">
+                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f0ece3]">
                   <img
-                    src={heroPlates[0].localImage}
+                    src={resolveCatalogImageUrl(heroPlates[0].localImage, 'thumb')}
                     alt={heroPlates[0].alt}
+                    decoding="async"
+                    fetchPriority="high"
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                   />
@@ -323,10 +326,11 @@ export function LandingView({
                 aria-label={`查看首屏样张：${heroPlates[3]?.style?.title ?? heroPlates[3].fallbackTitle}`}
                 className="specimen-shadow group absolute right-[0%] top-[0%] z-10 w-[31%] cursor-pointer border border-[var(--border)] bg-[var(--paper)] p-2 text-left transition-transform duration-200 hover:z-40 hover:-translate-y-1"
               >
-                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f4f1ea]">
+                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f0ece3]">
                   <img
-                    src={heroPlates[3].localImage}
+                    src={resolveCatalogImageUrl(heroPlates[3].localImage, 'thumb')}
                     alt={heroPlates[3].alt}
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                   />
@@ -344,10 +348,12 @@ export function LandingView({
                 aria-label={`查看首屏样张：${heroPlates[2]?.style?.title ?? heroPlates[2].fallbackTitle}`}
                 className="specimen-shadow group absolute right-[19%] top-[10%] z-20 w-[33%] cursor-pointer border border-[var(--border)] bg-[var(--paper)] p-2 text-left transition-transform duration-200 hover:z-40 hover:-translate-y-1"
               >
-                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f4f1ea]">
+                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f0ece3]">
                   <img
-                    src={heroPlates[2].localImage}
+                    src={resolveCatalogImageUrl(heroPlates[2].localImage, 'thumb')}
                     alt={heroPlates[2].alt}
+                    decoding="async"
+                    fetchPriority="high"
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                   />
@@ -365,10 +371,12 @@ export function LandingView({
                 aria-label={`查看首屏样张：${heroPlates[1]?.style?.title ?? heroPlates[1].fallbackTitle}`}
                 className="specimen-shadow group absolute bottom-[0%] left-[21%] z-30 w-[35%] cursor-pointer border border-[var(--border)] bg-[var(--paper)] p-2 text-left transition-transform duration-200 hover:z-40 hover:-translate-y-1"
               >
-                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f4f1ea]">
+                <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#f0ece3]">
                   <img
-                    src={heroPlates[1].localImage}
+                    src={resolveCatalogImageUrl(heroPlates[1].localImage, 'thumb')}
                     alt={heroPlates[1].alt}
+                    decoding="async"
+                    fetchPriority="high"
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                   />
@@ -380,8 +388,8 @@ export function LandingView({
             </div>
 
             {/* Mobile Clean 2×2 Specimen Grid */}
-            <div className="grid grid-cols-2 gap-3 sm:hidden">
-              {heroPlates.map((plate) => (
+            <div className="grid grid-cols-2 gap-2.5 sm:hidden">
+              {heroPlates.map((plate, idx) => (
                 <button
                   key={plate.plateNo}
                   type="button"
@@ -389,10 +397,12 @@ export function LandingView({
                   aria-label={`查看首屏样张：${plate.style?.title ?? plate.fallbackTitle}`}
                   className="specimen-shadow cursor-pointer border border-[var(--border)] bg-[var(--paper)] p-1.5 text-left"
                 >
-                  <div className="aspect-[4/3] w-full overflow-hidden bg-[#f4f1ea]">
+                  <div className="aspect-[4/3] w-full overflow-hidden bg-[#f0ece3]">
                     <img
-                      src={plate.localImage}
+                      src={resolveCatalogImageUrl(plate.localImage, 'thumb')}
                       alt={plate.alt}
+                      decoding="async"
+                      fetchPriority={idx < 2 ? 'high' : 'auto'}
                       referrerPolicy="no-referrer"
                       className="h-full w-full object-cover"
                     />
@@ -557,12 +567,11 @@ export function LandingView({
             </div>
 
             {selectedPurpose.usesLayout && sceneLayouts.length > 0 && (
-              <div className="mt-4 pt-3 border-t border-[var(--border)]/70">
-                <div className="mb-2.5 flex items-center justify-between text-xs text-[var(--muted)] sm:text-[11px]">
+              <div className="mt-4 border-t border-[var(--border)]/70 pt-3">
+                <div className="mb-2 flex items-center justify-between text-xs text-[var(--muted)] sm:text-[11px]">
                   <span>
-                    {selectedPurpose.label}专属版式示例（共 {sceneLayoutsCount} 套 · 点击直接锁定该版式进入画案）
+                    {selectedPurpose.label}专属版式（{sceneLayoutsCount} 套 · 点击直达画案）
                   </span>
-                  <span className="hidden sm:inline">工作台可随时切换或留空自由构图</span>
                 </div>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   {sceneLayouts.slice(0, 4).map((layout) => (
@@ -647,8 +656,8 @@ export function LandingView({
             </button>
           </div>
         ) : (
-          <div className="mt-2 grid grid-cols-1 gap-x-6 gap-y-8 sm:grid-cols-2 lg:grid-cols-4">
-            {visibleStyles.map((style) => {
+          <div className="mt-2 grid grid-cols-2 gap-x-3.5 gap-y-5 sm:gap-x-6 sm:gap-y-8 lg:grid-cols-4">
+            {visibleStyles.map((style, cardIdx) => {
               const categoryTag = STYLE_CATEGORY_TAG_LABELS[style.category] ?? '特色画风';
               const displaySceneKind =
                 activeScene !== 'all' && style.recommendedKinds.includes(activeScene)
@@ -660,7 +669,7 @@ export function LandingView({
               return (
                 <article key={style.id} className="group relative flex flex-col">
                   {/* Crisp Tokyo Print Specimen White Frame */}
-                  <div className="relative overflow-hidden rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-1.5 transition-all duration-200 group-hover:border-[#b9b2a4] group-hover:shadow-[0_12px_24px_-18px_rgba(23,23,22,0.28)]">
+                  <div className="relative overflow-hidden rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-1 sm:p-1.5 transition-all duration-200 group-hover:border-[#b9b2a4] group-hover:shadow-[0_12px_24px_-18px_rgba(23,23,22,0.28)]">
                     <button
                       type="button"
                       onClick={() => setActiveStyle(style)}
@@ -670,6 +679,8 @@ export function LandingView({
                       <StyleArtwork
                         style={style}
                         fit="cover"
+                        size="thumb"
+                        priority={cardIdx < 4}
                         className="aspect-[4/3] w-full transition-transform duration-300 group-hover:scale-[1.025]"
                       />
                     </button>
@@ -818,9 +829,9 @@ export function LandingView({
         )}
       </section>
 
-      {/* Bottom Editorial Spread: Prompt Studio & Upcoming Direct Image Generation */}
+      {/* Bottom Editorial Spread: Prompt Studio & Direct Image Generation */}
       <section className="border-t border-[var(--border)] bg-[var(--paper)]">
-        <div className="mx-auto grid max-w-[1400px] gap-10 px-5 py-14 md:px-8 lg:grid-cols-12 lg:items-start lg:gap-12 lg:py-16">
+        <div className="mx-auto grid max-w-[1400px] gap-8 px-5 py-12 md:px-8 lg:grid-cols-12 lg:items-start lg:gap-12 lg:py-14">
           <div className="lg:col-span-5">
             <p className="font-tabular text-xs font-semibold tracking-[0.12em] text-[var(--seal)] sm:text-[11px]">
               NO.02 · STUDIO WORKFLOW
@@ -828,8 +839,8 @@ export function LandingView({
             <h2 className="mt-2 font-editorial text-2xl font-bold leading-snug text-[var(--ink)] sm:text-3xl">
               下一幅画，从你的一句话开始。
             </h2>
-            <p className="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
-              不必背诵复杂参数。选定应用场景，系统自动匹配最对味的版式与画风 Skill，一键产出可直接用于即梦、Midjourney 与 GPT-4o 的专业提示词。
+            <p className="mt-2.5 text-sm leading-relaxed text-[var(--ink-soft)]">
+              选定场景与画风，一键产出适配即梦、Midjourney 与 GPT-4o 的提示词，或直接在站内绘制成片。
             </p>
           </div>
 
@@ -850,7 +861,7 @@ export function LandingView({
                     : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
                 }`}
               >
-                生成提示词（已开放）
+                生成提示词
               </button>
               <button
                 type="button"
@@ -863,27 +874,27 @@ export function LandingView({
                     : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
                 }`}
               >
-                站内直接生图（即将开放）
+                站内直接生图
               </button>
             </div>
 
-            <div role="tabpanel" className="mt-5">
+            <div role="tabpanel" className="mt-4">
               {activeTab === 'prompt' ? (
                 <div>
                   <h3 className="font-editorial text-lg font-semibold text-[var(--ink)]">
-                    全库 {activeCatalog.length} 款画风 Skill，一键适配多款生图工具
+                    {activeCatalog.length} 款画风 Skill，一键适配主流生图工具
                   </h3>
-                  <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
-                    支持 AI 智能润色与结构化极速生成，自动注入当前场景构图纪律与对应风格 Skill 指令，提供「中文通用」「Midjourney 英文」「去作者名安全版」三种格式切换。
+                  <p className="mt-1.5 text-sm leading-relaxed text-[var(--muted)]">
+                    自动注入场景构图与笔触规范，支持「中文通用」「Midjourney 英文」「去作者名安全版」三种格式，免费不限次使用。
                   </p>
                 </div>
               ) : (
                 <div>
                   <h3 className="font-editorial text-lg font-semibold text-[var(--ink)]">
-                    新用户建档即赠 5 次生图额度，上线即可直接出图
+                    新账号即赠 5 次额度，支持 1–4 张连贯组图直出
                   </h3>
-                  <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
-                    站内生图模型正在接入联调中，新验证账号赠送的 5 次生图机会永久保留不失效。现在可先进入工作台订阅上线提醒，并用免费提示词功能完成日常创作。
+                  <p className="mt-1.5 text-sm leading-relaxed text-[var(--muted)]">
+                    内置视觉导演自动对齐角色、场景与图内大字；仅在出图成功时扣次，失败自动退还，赠送额度永久有效。
                   </p>
                 </div>
               )}
@@ -891,7 +902,7 @@ export function LandingView({
               <button
                 type="button"
                 onClick={() => onStartCreation()}
-                className="mt-6 inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-5 py-2.5 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b]"
+                className="mt-5 inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-5 py-2.5 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b]"
               >
                 <span>开始这一幅</span>
                 <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
@@ -973,6 +984,8 @@ export function LandingView({
                 <StyleArtwork
                   style={activeStyle}
                   fit="contain"
+                  size="full"
+                  priority
                   className="h-[320px] w-full bg-transparent sm:h-[400px] md:h-[min(64dvh,560px)]"
                 />
               </div>

@@ -1,35 +1,63 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, MailCheck, UserCheck } from 'lucide-react';
-import { maskEmail, validateAccountUsername } from '../utils/promptEngine';
-import type { AuthMethod } from '../types';
+import { Eye, EyeOff, Mail, Send, Smartphone } from 'lucide-react';
+import type { AuthMethod, PublicSystemSettings, ServerUserQuota } from '../types';
+
+export interface LoginSuccessPayload {
+  authType: AuthMethod;
+  identifier: string;
+  displayName?: string;
+  token?: string;
+  quota?: ServerUserQuota;
+  emailVerified?: boolean;
+}
 
 interface LoginViewProps {
+  publicSettings: PublicSystemSettings;
   presetNotice?: string;
-  existingUsernames: string[];
-  onSuccess: (payload: { authType: AuthMethod; identifier: string }) => void;
+  onSuccess: (payload: LoginSuccessPayload) => void;
   onOpenPolicy: () => void;
   onOpenAdmin: () => void;
 }
 
-function generateSixDigitCode(): string {
-  return String(Math.floor(100000 + Math.random() * 900000));
-}
+type AuthSubMode = 'login' | 'register';
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const PHONE_RE = /^1[3-9]\d{9}$/;
 
 export function LoginView({
+  publicSettings,
   presetNotice,
-  existingUsernames,
   onSuccess,
   onOpenPolicy,
   onOpenAdmin,
 }: LoginViewProps) {
-  const [authTab, setAuthTab] = useState<AuthMethod>('username');
-  const [username, setUsername] = useState('');
-  const [step, setStep] = useState<'email' | 'otp'>('email');
+  const [authTab, setAuthTab] = useState<AuthMethod>(() =>
+    publicSettings.defaultAuthTab === 'phone' ? 'phone' : 'email'
+  );
+  const [subMode, setSubMode] = useState<AuthSubMode>('login');
+
+  // Shared credentials state
   const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+
+  // Optional registration verification code (email only, if enabled by admin)
   const [codeInput, setCodeInput] = useState('');
-  const [sentCode, setSentCode] = useState('');
   const [cooldown, setCooldown] = useState(0);
+  const [sendingCode, setSendingCode] = useState(false);
+  const [codeSentNotice, setCodeSentNotice] = useState('');
+
+  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    if (!publicSettings.allowRegistration && subMode === 'register') {
+      setSubMode('login');
+    }
+  }, [publicSettings.allowRegistration, subMode]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -39,57 +67,179 @@ export function LoginView({
     return () => window.clearInterval(timer);
   }, [cooldown]);
 
-  const trimmedUsername = username.trim();
-  const isReturningUsername =
-    trimmedUsername.length >= 2 &&
-    existingUsernames.some((name) => name.toLowerCase() === trimmedUsername.toLowerCase());
-
-  const handleUsernameSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const check = validateAccountUsername(username);
-    if (!check.ok) {
-      setErrorMsg(check.error || '请输入有效的账号名。');
+  const handleSendRegisterCode = async () => {
+    if (cooldown > 0 || sendingCode) return;
+    const cleaned = email.trim().toLowerCase();
+    if (!EMAIL_RE.test(cleaned)) {
+      setErrorMsg('请先输入有效的邮箱地址，例如 you@example.com');
       return;
     }
     setErrorMsg('');
-    onSuccess({ authType: 'username', identifier: check.normalized });
+    setCodeSentNotice('');
+    setSendingCode(true);
+    try {
+      const res = await fetch('/api/auth/send-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleaned, purpose: 'register' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (typeof data.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
+          setCooldown(data.retryAfterSeconds);
+        }
+        setErrorMsg(data.message || '发送验证码失败，请稍后重试。');
+        return;
+      }
+      setCooldown(60);
+      setCodeSentNotice(data.message || '验证码已发送至你的邮箱，请在 5 分钟内查收。');
+    } catch {
+      setErrorMsg('网络请求异常，发送验证码失败。');
+    } finally {
+      setSendingCode(false);
+    }
   };
 
-  const handleRequestCode = (e: React.FormEvent) => {
+  const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) {
+    if (submitting) return;
+
+    const cleanedEmail = email.trim().toLowerCase();
+    const cleanedPhone = phone.replace(/[\s-]/g, '').replace(/^\+?86/, '');
+
+    if (authTab === 'email' && !EMAIL_RE.test(cleanedEmail)) {
       setErrorMsg('请输入有效的邮箱地址，例如 you@example.com');
       return;
     }
+    if (authTab === 'phone' && !PHONE_RE.test(cleanedPhone)) {
+      setErrorMsg('请输入有效的 11 位中国大陆手机号。');
+      return;
+    }
+    if (!password) {
+      setErrorMsg('请输入登录密码。');
+      return;
+    }
+
     setErrorMsg('');
-    const nextCode = generateSixDigitCode();
-    setSentCode(nextCode);
-    setCodeInput('');
-    setCooldown(60);
-    setStep('otp');
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          authTab === 'phone'
+            ? { authType: 'phone', phone: cleanedPhone, password }
+            : { authType: 'email', email: cleanedEmail, password }
+        ),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setErrorMsg(
+          data.message ||
+            (authTab === 'phone' ? '手机号或密码不正确，请核对后重试。' : '邮箱或密码不正确，请核对后重试。')
+        );
+        return;
+      }
+      const identifier =
+        authTab === 'phone'
+          ? data.user?.phone || cleanedPhone
+          : data.user?.email || cleanedEmail;
+      onSuccess({
+        authType: authTab,
+        identifier,
+        displayName: data.user?.displayName || identifier,
+        token: data.token,
+        quota: data.quota as ServerUserQuota | undefined,
+        emailVerified: Boolean(data.user?.emailVerified),
+      });
+    } catch {
+      setErrorMsg('网络请求异常，请稍后重试。');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleResend = () => {
-    if (cooldown > 0) return;
-    const nextCode = generateSixDigitCode();
-    setSentCode(nextCode);
-    setCooldown(60);
-    setErrorMsg('');
-  };
-
-  const handleVerify = (e: React.FormEvent) => {
+  const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (codeInput.trim().length !== 6) {
-      setErrorMsg('请输入完整的 6 位数字验证码。');
+    if (submitting) return;
+    if (!publicSettings.allowRegistration) {
+      setErrorMsg('当前站点暂未开放新用户注册。');
       return;
     }
-    if (codeInput.trim() !== sentCode) {
-      setErrorMsg('验证码不匹配，请核对最新发送的 6 位数字。');
+
+    const cleanedEmail = email.trim().toLowerCase();
+    const cleanedPhone = phone.replace(/[\s-]/g, '').replace(/^\+?86/, '');
+
+    if (authTab === 'email' && !EMAIL_RE.test(cleanedEmail)) {
+      setErrorMsg('请输入有效的邮箱地址，例如 you@example.com');
       return;
     }
+    if (authTab === 'phone' && !PHONE_RE.test(cleanedPhone)) {
+      setErrorMsg('请输入有效的 11 位中国大陆手机号。');
+      return;
+    }
+    if (password.length < 8 || password.length > 72) {
+      setErrorMsg('登录密码长度需在 8–72 位之间。');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMsg('两次输入的密码不一致，请重新确认。');
+      return;
+    }
+    if (
+      authTab === 'email' &&
+      publicSettings.requireEmailVerification &&
+      codeInput.trim().length !== 6
+    ) {
+      setErrorMsg('请输入发送到邮箱的 6 位数字验证码。');
+      return;
+    }
+
     setErrorMsg('');
-    onSuccess({ authType: 'email', identifier: email.trim().toLowerCase() });
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          authTab === 'phone'
+            ? {
+                authType: 'phone',
+                phone: cleanedPhone,
+                password,
+                displayName: displayName.trim(),
+              }
+            : {
+                authType: 'email',
+                email: cleanedEmail,
+                password,
+                displayName: displayName.trim(),
+                verificationCode: codeInput.trim(),
+              }
+        ),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.message || '注册失败，请检查输入信息。');
+        return;
+      }
+      const identifier =
+        authTab === 'phone'
+          ? data.user?.phone || cleanedPhone
+          : data.user?.email || cleanedEmail;
+      onSuccess({
+        authType: authTab,
+        identifier,
+        displayName: data.user?.displayName || displayName.trim() || identifier,
+        token: data.token,
+        quota: data.quota as ServerUserQuota | undefined,
+        emailVerified: Boolean(data.user?.emailVerified),
+      });
+    } catch {
+      setErrorMsg('网络请求异常，注册未能完成。');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -101,277 +251,374 @@ export function LoginView({
           </p>
         )}
 
-        {step === 'email' && (
-          <>
-            <p className="font-tabular text-[11px] font-semibold tracking-[0.1em] text-[var(--seal)]">
-              DRAWNOTE STUDIO · 创作画室通行证
-            </p>
-            <h1 className="mt-1.5 font-editorial text-2xl font-bold text-[var(--ink)]">
-              进入你的创作空间
-            </h1>
+        <p className="font-tabular text-[11px] font-semibold tracking-[0.1em] text-[var(--seal)]">
+          DRAWNOTE STUDIO · 创作画室通行证
+        </p>
+        <h1 className="mt-1.5 font-editorial text-2xl font-bold text-[var(--ink)]">
+          进入你的创作空间
+        </h1>
+        <p className="mt-1 text-xs text-[var(--muted)]">
+          仅支持邮箱或手机号密码登录，确保积分与作品数据跨设备安全同步。
+        </p>
 
-            <div
-              role="tablist"
-              aria-label="登录与注册方式"
-              className="mt-5 flex items-center gap-6 border-b border-[var(--border)]"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={authTab === 'username'}
-                onClick={() => {
-                  setAuthTab('username');
-                  setErrorMsg('');
-                }}
-                className={`-mb-px min-h-[40px] cursor-pointer whitespace-nowrap border-b-2 pb-2.5 text-[13px] font-semibold transition-colors sm:min-h-0 sm:text-xs ${
-                  authTab === 'username'
-                    ? 'border-[var(--seal)] text-[var(--seal)]'
-                    : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                账号名注册 / 登录
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={authTab === 'email'}
-                onClick={() => {
-                  setAuthTab('email');
-                  setErrorMsg('');
-                }}
-                className={`-mb-px min-h-[40px] cursor-pointer whitespace-nowrap border-b-2 pb-2.5 text-[13px] font-semibold transition-colors sm:min-h-0 sm:text-xs ${
-                  authTab === 'email'
-                    ? 'border-[var(--seal)] text-[var(--seal)]'
-                    : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                邮箱验证码
-              </button>
-            </div>
-          </>
-        )}
+        {/* Primary Auth Method Tabs: Email vs Phone (Password Required, Zero Passwordless) */}
+        <div
+          role="tablist"
+          aria-label="账号类型"
+          className="mt-5 flex items-center gap-6 border-b border-[var(--border)]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={authTab === 'email'}
+            onClick={() => {
+              setAuthTab('email');
+              setErrorMsg('');
+              setCodeSentNotice('');
+            }}
+            className={`-mb-px inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap border-b-2 pb-2.5 text-[13px] font-semibold transition-colors sm:min-h-0 sm:text-xs ${
+              authTab === 'email'
+                ? 'border-[var(--seal)] text-[var(--seal)]'
+                : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>邮箱账号</span>
+          </button>
 
-        {authTab === 'username' && step === 'email' && (
-          <form onSubmit={handleUsernameSubmit} noValidate className="mt-6">
-            <div>
-              <label
-                htmlFor="login-username"
-                className="mb-2 block text-xs font-semibold text-[var(--ink)]"
-              >
-                账号名
-              </label>
-              <input
-                id="login-username"
-                type="text"
-                autoComplete="username"
-                autoFocus
-                maxLength={24}
-                required
-                value={username}
-                onChange={(e) => {
-                  setUsername(e.target.value);
-                  setErrorMsg('');
-                }}
-                placeholder="输入 2–24 位中英文、数字或下划线（如 林间画师）"
-                className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
-              />
-              <p className="mt-2 flex items-center gap-1.5 text-xs text-[var(--muted)]">
-                <UserCheck className="h-3.5 w-3.5 shrink-0 text-[var(--seal)]" aria-hidden="true" />
-                <span>
-                  {isReturningUsername
-                    ? '已识别本机已有账号，点击即可恢复你的额度与创作记录。'
-                    : '无需邮箱验证，输入账号名即可完成注册并自动赠送 5 次生图额度。'}
-                </span>
-              </p>
-            </div>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={authTab === 'phone'}
+            onClick={() => {
+              setAuthTab('phone');
+              setErrorMsg('');
+              setCodeSentNotice('');
+            }}
+            className={`-mb-px inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 whitespace-nowrap border-b-2 pb-2.5 text-[13px] font-semibold transition-colors sm:min-h-0 sm:text-xs ${
+              authTab === 'phone'
+                ? 'border-[var(--seal)] text-[var(--seal)]'
+                : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>手机号账号</span>
+          </button>
+        </div>
 
-            {existingUsernames.length > 0 && (
-              <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-[var(--muted)]">最近使用：</span>
-                {existingUsernames.slice(0, 4).map((name) => (
-                  <button
-                    key={name}
-                    type="button"
-                    onClick={() => {
-                      setUsername(name);
-                      setErrorMsg('');
-                    }}
-                    className="cursor-pointer rounded-[3px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs text-[var(--ink)] transition-colors hover:border-[var(--ink)]"
-                  >
-                    {name}
-                  </button>
-                ))}
+        {/* Sub-mode Switch: Password Login vs Register */}
+        <div className="mt-5 grid grid-cols-2 gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--bg)] p-1 text-xs">
+          <button
+            type="button"
+            aria-pressed={subMode === 'login'}
+            onClick={() => {
+              setSubMode('login');
+              setErrorMsg('');
+              setCodeSentNotice('');
+            }}
+            className={`cursor-pointer rounded-[3px] py-1.5 font-semibold ${
+              subMode === 'login'
+                ? 'bg-[var(--ink)] text-[#fbf9f4]'
+                : 'text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            {authTab === 'phone' ? '手机号登录' : '邮箱登录'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={subMode === 'register'}
+            disabled={!publicSettings.allowRegistration}
+            onClick={() => {
+              setSubMode('register');
+              setErrorMsg('');
+              setCodeSentNotice('');
+            }}
+            className={`cursor-pointer rounded-[3px] py-1.5 font-semibold disabled:cursor-not-allowed disabled:opacity-40 ${
+              subMode === 'register'
+                ? 'bg-[var(--ink)] text-[#fbf9f4]'
+                : 'text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            {publicSettings.allowRegistration ? '注册新账号' : '注册已暂停'}
+          </button>
+        </div>
+
+        {/* Form A: Password Login */}
+        {subMode === 'login' && (
+          <form onSubmit={handlePasswordLogin} noValidate className="mt-4 space-y-4">
+            {authTab === 'email' ? (
+              <div>
+                <label htmlFor="login-email" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                  邮箱地址
+                </label>
+                <input
+                  id="login-email"
+                  type="email"
+                  autoComplete="email"
+                  autoFocus
+                  required
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    setErrorMsg('');
+                  }}
+                  placeholder="you@example.com"
+                  className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
+                />
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="login-phone" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                  手机号码（中国大陆 11 位）
+                </label>
+                <input
+                  id="login-phone"
+                  type="tel"
+                  inputMode="numeric"
+                  autoComplete="tel"
+                  autoFocus
+                  maxLength={14}
+                  required
+                  value={phone}
+                  onChange={(e) => {
+                    setPhone(e.target.value.replace(/[^\d+\-\s]/g, ''));
+                    setErrorMsg('');
+                  }}
+                  placeholder="例如 13812345678"
+                  className="font-tabular w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:font-sans placeholder:text-[#9b9991] sm:text-sm"
+                />
               </div>
             )}
 
-            {errorMsg && (
-              <p role="alert" className="mt-3 text-xs font-medium text-[var(--seal)]">
-                {errorMsg}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              className="mt-5 w-full cursor-pointer rounded-[4px] bg-[var(--ink)] px-5 py-3 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b]"
-            >
-              {isReturningUsername ? '登录进入创作画案' : '注册并进入创作画案'}
-            </button>
-
-            <p className="mt-4 text-xs leading-relaxed text-[var(--muted)]">
-              注册或登录即表示你已阅读
-              <button
-                type="button"
-                onClick={onOpenPolicy}
-                className="mx-1 cursor-pointer font-medium text-[var(--ink)] underline underline-offset-4 hover:text-[var(--seal)]"
-              >
-                使用与隐私说明
-              </button>
-              。新账号首次建档即赠送 5 次生图额度，提示词功能不限次免费使用。
-            </p>
-          </form>
-        )}
-
-        {authTab === 'email' && step === 'email' && (
-          <form onSubmit={handleRequestCode} noValidate className="mt-6">
             <div>
-              <label htmlFor="login-email" className="mb-2 block text-xs font-semibold text-[var(--ink)]">
-                邮箱地址
+              <label htmlFor="login-password" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                登录密码
               </label>
-              <input
-                id="login-email"
-                type="email"
-                autoComplete="email"
-                autoFocus
-                required
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  setErrorMsg('');
-                }}
-                placeholder="you@example.com"
-                className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
-              />
-            </div>
-
-            {errorMsg && (
-              <p role="alert" className="mt-3 text-xs font-medium text-[var(--seal)]">
-                {errorMsg}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              className="mt-5 w-full cursor-pointer rounded-[4px] bg-[var(--ink)] px-5 py-3 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b]"
-            >
-              获取验证码
-            </button>
-
-            <p className="mt-4 text-xs leading-relaxed text-[var(--muted)]">
-              登录即表示你已阅读
-              <button
-                type="button"
-                onClick={onOpenPolicy}
-                className="mx-1 cursor-pointer font-medium text-[var(--ink)] underline underline-offset-4 hover:text-[var(--seal)]"
-              >
-                使用与隐私说明
-              </button>
-              。新验证建档一次赠送 5 次生图额度，提示词功能不限次免费使用。
-            </p>
-          </form>
-        )}
-
-        {authTab === 'email' && step === 'otp' && (
-          <form onSubmit={handleVerify} noValidate>
-            <button
-              type="button"
-              onClick={() => {
-                setStep('email');
-                setErrorMsg('');
-              }}
-              className="mb-4 inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--ink)]"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>更换邮箱或切换方式</span>
-            </button>
-
-            <h1 className="font-editorial text-2xl font-bold text-[var(--ink)]">
-              查看邮箱验证码
-            </h1>
-
-            <p className="mt-2 flex items-center gap-1.5 text-sm text-[var(--ink-soft)]">
-              <MailCheck className="h-4 w-4 shrink-0 text-[var(--seal)]" aria-hidden="true" />
-              <span>
-                验证码已发送至 <strong className="font-semibold text-[var(--ink)]">{maskEmail(email)}</strong>
-              </span>
-            </p>
-
-            <div className="mt-4 rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3.5 py-2.5 text-xs text-[var(--ink-soft)]">
-              <div className="flex items-center justify-between gap-2">
-                <span>
-                  演示发信预览 · 主题：
-                  <span className="font-tabular font-semibold text-[var(--seal)]">
-                    [{sentCode}] 画语 DrawNote 登录验证码
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCodeInput(sentCode);
+              <div className="relative">
+                <input
+                  id="login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
                     setErrorMsg('');
                   }}
-                  className="shrink-0 cursor-pointer font-semibold text-[var(--ink)] underline underline-offset-2 hover:text-[var(--seal)]"
+                  placeholder="输入你的登录密码"
+                  className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] py-2.5 pl-3.5 pr-10 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--ink)]"
                 >
-                  一键填入
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
             </div>
 
-            <div className="mt-5">
-              <label htmlFor="login-otp" className="mb-2 block text-xs font-semibold text-[var(--ink)]">
-                6 位验证码
-              </label>
-              <input
-                id="login-otp"
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                autoFocus
-                value={codeInput}
-                onChange={(e) => {
-                  setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
-                  setErrorMsg('');
-                }}
-                placeholder="输入 6 位数字验证码"
-                className="font-tabular w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base tracking-[0.25em] text-[var(--ink)] placeholder:tracking-normal placeholder:text-sm placeholder:text-[#9b9991]"
-              />
-            </div>
-
             {errorMsg && (
-              <p role="alert" className="mt-3 text-xs font-medium text-[var(--seal)]">
+              <p role="alert" className="text-xs font-medium text-[var(--seal)]">
                 {errorMsg}
               </p>
             )}
 
             <button
               type="submit"
-              className="mt-5 w-full cursor-pointer rounded-[4px] bg-[var(--ink)] px-5 py-3 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b]"
+              disabled={submitting}
+              className="w-full cursor-pointer rounded-[4px] bg-[var(--ink)] px-5 py-3 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b] disabled:opacity-60"
             >
-              验证并登录
+              {submitting ? '正在验证登录…' : '登录进入创作画案'}
             </button>
-
-            <div className="mt-4 flex items-center justify-between text-xs text-[var(--muted)]">
-              <span>验证码 5 分钟内有效</span>
-              <button
-                type="button"
-                disabled={cooldown > 0}
-                onClick={handleResend}
-                className="cursor-pointer font-medium text-[var(--seal)] disabled:cursor-not-allowed disabled:text-[var(--muted)]"
-              >
-                {cooldown > 0 ? `重新发送 (${cooldown}s)` : '重新发送验证码'}
-              </button>
-            </div>
           </form>
         )}
+
+        {/* Form B: Account Registration */}
+        {subMode === 'register' && (
+          <form onSubmit={handleRegister} noValidate className="mt-4 space-y-3.5">
+            {authTab === 'email' ? (
+              <div>
+                <label htmlFor="reg-email" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                  注册邮箱
+                </label>
+                <input
+                  id="reg-email"
+                  type="email"
+                  autoComplete="email"
+                  autoFocus
+                  required
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    setErrorMsg('');
+                  }}
+                  placeholder="you@example.com"
+                  className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
+                />
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="reg-phone" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                  注册手机号（中国大陆 11 位）
+                </label>
+                <input
+                  id="reg-phone"
+                  type="tel"
+                  inputMode="numeric"
+                  autoComplete="tel"
+                  autoFocus
+                  maxLength={14}
+                  required
+                  value={phone}
+                  onChange={(e) => {
+                    setPhone(e.target.value.replace(/[^\d+\-\s]/g, ''));
+                    setErrorMsg('');
+                  }}
+                  placeholder="例如 13812345678"
+                  className="font-tabular w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:font-sans placeholder:text-[#9b9991] sm:text-sm"
+                />
+              </div>
+            )}
+
+            <div>
+              <label htmlFor="reg-name" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                创作者昵称（选填）
+              </label>
+              <input
+                id="reg-name"
+                type="text"
+                maxLength={24}
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder={
+                  authTab === 'phone' ? '留空默认显示脱敏手机号' : '留空则默认使用邮箱前缀'
+                }
+                className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
+              />
+            </div>
+
+            {authTab === 'email' && publicSettings.requireEmailVerification && (
+              <div>
+                <label htmlFor="reg-code" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                  邮箱注册验证码
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="reg-code"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={codeInput}
+                    onChange={(e) => {
+                      setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      setErrorMsg('');
+                    }}
+                    placeholder="6 位数字验证码"
+                    className="font-tabular min-w-0 flex-1 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-sm text-[var(--ink)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={cooldown > 0 || sendingCode}
+                    onClick={() => void handleSendRegisterCode()}
+                    className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg)] px-3 py-2.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {sendingCode ? '发送中…' : cooldown > 0 ? `${cooldown}s 后重发` : '发送验证码'}
+                    </span>
+                  </button>
+                </div>
+                {codeSentNotice && (
+                  <p className="mt-1.5 text-xs text-[var(--green)]">{codeSentNotice}</p>
+                )}
+              </div>
+            )}
+
+            <div>
+              <label htmlFor="reg-password" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                设置密码（至少 8 位）
+              </label>
+              <div className="relative">
+                <input
+                  id="reg-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  required
+                  minLength={8}
+                  maxLength={72}
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setErrorMsg('');
+                  }}
+                  placeholder="请输入 8–72 位登录密码"
+                  className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] py-2.5 pl-3.5 pr-10 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer p-1 text-[var(--muted)] hover:text-[var(--ink)]"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="reg-confirm" className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
+                确认密码
+              </label>
+              <input
+                id="reg-confirm"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="new-password"
+                required
+                minLength={8}
+                maxLength={72}
+                value={confirmPassword}
+                onChange={(e) => {
+                  setConfirmPassword(e.target.value);
+                  setErrorMsg('');
+                }}
+                placeholder="再次输入登录密码"
+                className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
+              />
+            </div>
+
+            {errorMsg && (
+              <p role="alert" className="text-xs font-medium text-[var(--seal)]">
+                {errorMsg}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full cursor-pointer rounded-[4px] bg-[var(--ink)] px-5 py-3 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b] disabled:opacity-60"
+            >
+              {submitting
+                ? '正在注册账号…'
+                : publicSettings.defaultFreeCredits > 0
+                ? `注册账号并领取 ${publicSettings.defaultFreeCredits} 积分`
+                : '完成注册并进入画案'}
+            </button>
+          </form>
+        )}
+
+        <p className="mt-4 text-xs leading-relaxed text-[var(--muted)]">
+          继续即同意
+          <button
+            type="button"
+            onClick={onOpenPolicy}
+            className="mx-1 cursor-pointer font-medium text-[var(--ink)] underline underline-offset-4 hover:text-[var(--seal)]"
+          >
+            使用与隐私说明
+          </button>
+          · 新账号赠 {publicSettings.defaultFreeCredits} 积分，支持支付宝随时充值。
+        </p>
       </div>
 
       <div className="mt-4 text-center">

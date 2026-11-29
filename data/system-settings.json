@@ -1,0 +1,20 @@
+{
+  "siteName": "画语 DrawNote",
+  "defaultAuthTab": "email",
+  "allowRegistration": true,
+  "allowGuestUsernameLogin": true,
+  "requireEmailVerification": false,
+  "defaultFreeCredits": 5,
+  "maxBatchCount": 4,
+  "announcementEnabled": false,
+  "announcementText": "",
+  "emailProvider": "none",
+  "emailFromName": "画语 DrawNote",
+  "emailFromAddress": "",
+  "smtpHost": "",
+  "smtpPort": 465,
+  "smtpSecure": true,
+  "smtpUser": "",
+  "smtpPass": "",
+  "resendApiKey": ""
+}

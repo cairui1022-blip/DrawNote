@@ -33,24 +33,35 @@ import {
   getLayoutsForKind,
   pickRecommendedStyleForKind,
   PROMPT_REFINEMENT_OPTIONS,
-  resolveInitialWorkbenchMode,
   summarizeDraftConditions,
   type PromptRefinementId,
 } from '../utils/promptEngine';
+import {
+  buildMultiPromptSeries,
+  GENERATION_COUNT_OPTIONS,
+  getDefaultTextModeForKind,
+  normalizeImageTextMode,
+  resolveGenerationCount,
+} from '../utils/imagePromptCompiler';
 import { LayoutSchematic, StyleArtwork } from './CatalogArtwork';
+import { ImageOverlayStudio } from './ImageOverlayStudio';
 import { VisualPickerModal, type PickerSlot } from './VisualPickerModal';
 import type {
   CreationDraft,
+  GeneratedImageArtifact,
+  GeneratedImageItem,
+  GenerationCountOption,
   ImageModelPublicConfig,
+  ImageTextMode,
   InspirationPreset,
   PromptFormat,
   PromptHistoryRecord,
   PurposeKind,
   ServerUserQuota,
   StyleItem,
+  TypographyOverlayConfig,
   UserSession,
   UserTemplate,
-  WorkbenchMode,
 } from '../types';
 
 interface WorkbenchViewProps {
@@ -62,16 +73,12 @@ interface WorkbenchViewProps {
   onChangeDraft: (next: CreationDraft) => void;
   lastPrompt: {
     text: string;
+    promptItems?: Array<{ label: string; text: string }>;
     format: PromptFormat;
     usedAi: boolean;
   } | null;
-  lastGeneratedImage?: {
-    imageUrl: string;
-    promptText: string;
-    modelLabel: string;
-    ratio: string;
-    createdAt: string;
-  } | null;
+  lastGeneratedImage?: GeneratedImageArtifact | null;
+  onGeneratedImageChanged?: (next: GeneratedImageArtifact | null) => void;
   onPromptGenerated: (record: PromptHistoryRecord) => void;
   onSaveTemplate: (template: UserTemplate) => void;
   favoriteStyleIds: string[];
@@ -80,6 +87,7 @@ interface WorkbenchViewProps {
   onRecordRecentStyle: (styleId: string) => void;
   onToggleWaitlist: () => void;
   onOpenTasks: () => void;
+  onOpenRecharge?: () => void;
   onNotify: (text: string, tone?: 'success' | 'info') => void;
   isAdmin: boolean;
   onOpenSkillAdmin?: () => void;
@@ -89,6 +97,7 @@ interface SessionVersion {
   id: string;
   label: string;
   text: string;
+  promptItems?: Array<{ label: string; text: string }>;
   format: PromptFormat;
   usedAi: boolean;
 }
@@ -127,6 +136,7 @@ export function WorkbenchView({
   onChangeDraft,
   lastPrompt,
   lastGeneratedImage = null,
+  onGeneratedImageChanged,
   onPromptGenerated,
   onSaveTemplate,
   favoriteStyleIds,
@@ -135,17 +145,13 @@ export function WorkbenchView({
   onRecordRecentStyle,
   onToggleWaitlist,
   onOpenTasks,
+  onOpenRecharge,
   onNotify,
   isAdmin,
   onOpenSkillAdmin,
 }: WorkbenchViewProps) {
-  const userChangedModeRef = useRef(false);
-  const [mode, setMode] = useState<WorkbenchMode>(() =>
-    resolveInitialWorkbenchMode(
-      availableImageModels.map((m) => m.id),
-      null,
-      false
-    )
+  const [activeResultView, setActiveResultView] = useState<'image' | 'prompt'>(() =>
+    lastGeneratedImage ? 'image' : 'prompt'
   );
   const [selectedModelId, setSelectedModelId] = useState<string>(
     () =>
@@ -153,18 +159,24 @@ export function WorkbenchView({
       availableImageModels[0]?.id ??
       ''
   );
-  const [generatedImage, setGeneratedImage] = useState<{
-    imageUrl: string;
-    promptText: string;
-    modelLabel: string;
-    ratio: string;
-    createdAt: string;
-  } | null>(lastGeneratedImage);
+  const [generatedImage, setGeneratedImage] = useState<GeneratedImageArtifact | null>(
+    lastGeneratedImage
+  );
   const [format, setFormat] = useState<PromptFormat>(lastPrompt?.format ?? 'cn_natural');
   const [pickerSlot, setPickerSlot] = useState<PickerSlot | null>(null);
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [generatingKind, setGeneratingKind] = useState<'image' | 'prompt' | null>(null);
+  const isGenerating = generatingKind !== null;
   const [errorBanner, setErrorBanner] = useState<{ message: string } | null>(null);
+  const [imageStageText, setImageStageText] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [activePromptItemIndex, setActivePromptItemIndex] = useState(0);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const [sessionVersions, setSessionVersions] = useState<SessionVersion[]>(() =>
     lastPrompt
@@ -173,6 +185,7 @@ export function WorkbenchView({
             id: 'v_init',
             label: 'v1',
             text: lastPrompt.text,
+            promptItems: lastPrompt.promptItems,
             format: lastPrompt.format,
             usedAi: lastPrompt.usedAi,
           },
@@ -215,9 +228,21 @@ export function WorkbenchView({
     [draft, activeStyles]
   );
 
+  const activeTextMode: ImageTextMode = normalizeImageTextMode(draft.textMode, draft.kind);
+  const activeBatchCount: GenerationCountOption = draft.batchCount ?? 'auto';
+  const resolvedCount = resolveGenerationCount(activeBatchCount);
+
+  useEffect(() => {
+    setGeneratedImage(lastGeneratedImage);
+    if (lastGeneratedImage) {
+      setActiveResultView('image');
+    }
+  }, [lastGeneratedImage]);
+
   useEffect(() => {
     if (lastPrompt) {
       setFormat(lastPrompt.format);
+      setActivePromptItemIndex(0);
     }
   }, [lastPrompt]);
 
@@ -234,10 +259,7 @@ export function WorkbenchView({
         ''
       );
     });
-    if (!userChangedModeRef.current && !lastPrompt) {
-      setMode('image');
-    }
-  }, [availableImageModels, lastPrompt]);
+  }, [availableImageModels]);
 
   const totalCredits = session.creditsGift + session.creditsRedeem + session.creditsPaid;
   const selectedImageModel =
@@ -279,6 +301,7 @@ export function WorkbenchView({
       layoutId: nextLayoutId,
       styleId: nextStyleId,
       ratio: purpose.recommendedRatio,
+      textMode: getDefaultTextModeForKind(kind),
     });
     if (switchedStyleTitle) {
       onNotify(
@@ -307,11 +330,8 @@ export function WorkbenchView({
   };
 
   const handleApplyPreset = (preset: InspirationPreset) => {
-    onChangeDraft({ ...preset.draft });
+    onChangeDraft({ ...preset.draft, batchCount: activeBatchCount });
     onRecordRecentStyle(preset.draft.styleId);
-    if (availableImageModels.length === 0) {
-      setMode('prompt');
-    }
     setErrorBanner(null);
     onNotify(`已填入灵感案例「${preset.title}」`);
   };
@@ -348,6 +368,8 @@ export function WorkbenchView({
         primaryColorId: snap.primaryColorId,
         accentColorIds: [...snap.accentColorIds],
         ratio: snap.ratio,
+        batchCount: snap.batchCount,
+        characterAnchor: snap.characterAnchor?.trim() || undefined,
         topicPrefix:
           templateModal.includeTopic && snap.topic.trim()
             ? snap.topic.trim()
@@ -364,7 +386,8 @@ export function WorkbenchView({
       setErrorBanner({ message: '请先在左侧写下你想画的主题内容，或点击右侧灵感示例一键填充。' });
       return;
     }
-    setIsGenerating(true);
+    setGeneratingKind('prompt');
+    setActiveResultView('prompt');
     setErrorBanner(null);
     setCopied(false);
 
@@ -376,6 +399,8 @@ export function WorkbenchView({
           draft,
           format: targetFormat,
           mode: 'structured',
+          count: activeBatchCount,
+          accountKey: session?.accountKey,
         }),
       });
       const data = await response.json();
@@ -386,6 +411,12 @@ export function WorkbenchView({
         return;
       }
 
+      const promptItems: Array<{ label: string; text: string }> | undefined = Array.isArray(
+        data.promptItems
+      )
+        ? data.promptItems
+        : undefined;
+
       const record: PromptHistoryRecord = {
         id: `pr_${Date.now()}`,
         type: 'prompt',
@@ -393,22 +424,32 @@ export function WorkbenchView({
         format: targetFormat,
         usedAi: false,
         promptText: data.prompt,
-        draft: { ...draft, accentColorIds: [...draft.accentColorIds] },
+        promptItems,
+        draft: { ...draft, batchCount: activeBatchCount, accentColorIds: [...draft.accentColorIds] },
       };
       onPromptGenerated(record);
       appendSessionVersion({
         text: data.prompt,
+        promptItems,
         format: targetFormat,
         usedAi: false,
       });
+      setActivePromptItemIndex(0);
       if (draft.styleId) {
         onRecordRecentStyle(draft.styleId);
+      }
+      if (resolvedCount > 1) {
+        onNotify(`已生成 ${resolvedCount} 张连贯组图提示词`);
       }
       if (window.innerWidth < 1024) {
         resultPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     } catch {
-      const fallbackPrompt = buildStructuredPrompt(draft, targetFormat, activeStyles);
+      const fallbackItems = buildMultiPromptSeries(draft, targetFormat, resolvedCount, activeStyles);
+      const fallbackPrompt =
+        fallbackItems.length > 1
+          ? fallbackItems.map((item) => `【${item.label}】\n${item.text}`).join('\n\n---\n\n')
+          : fallbackItems[0]?.text ?? buildStructuredPrompt(draft, targetFormat, activeStyles);
       const record: PromptHistoryRecord = {
         id: `pr_${Date.now()}`,
         type: 'prompt',
@@ -416,16 +457,19 @@ export function WorkbenchView({
         format: targetFormat,
         usedAi: false,
         promptText: fallbackPrompt,
-        draft: { ...draft, accentColorIds: [...draft.accentColorIds] },
+        promptItems: fallbackItems,
+        draft: { ...draft, batchCount: activeBatchCount, accentColorIds: [...draft.accentColorIds] },
       };
       onPromptGenerated(record);
       appendSessionVersion({
         text: fallbackPrompt,
+        promptItems: fallbackItems,
         format: targetFormat,
         usedAi: false,
       });
+      setActivePromptItemIndex(0);
     } finally {
-      setIsGenerating(false);
+      setGeneratingKind(null);
     }
   };
 
@@ -436,64 +480,188 @@ export function WorkbenchView({
     }
     if (availableImageModels.length === 0) {
       setErrorBanner({
-        message: '管理员尚未配置并启用服务端生图模型 Key，可先切换为免费的「生成提示词」。',
+        message: '管理员尚未配置并启用服务端生图模型 Key，可先点击左侧「生成提示词」免费出稿。',
       });
       return;
     }
-    if (totalCredits < 1) {
+    if (totalCredits < resolvedCount) {
       setErrorBanner({
-        message: '你的 5 次体验生图额度已用完，可在「我的账户 -> 兑换与邀请」输入兑换码补充次数，或继续免费使用提示词。',
+        message: `当前剩余 ${totalCredits} 次额度，不足以生成 ${resolvedCount} 张图片；请减少生成张数、前往账户页兑换补充，或免费使用「生成提示词」。`,
       });
       return;
     }
 
-    setIsGenerating(true);
+    setGeneratingKind('image');
+    setImageStageText('正在提交生图任务…');
+    setActiveResultView('image');
     setErrorBanner(null);
     setCopied(false);
 
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 58_000);
+    const submitController = new AbortController();
+    const submitTimeoutId = window.setTimeout(() => submitController.abort(), 20_000);
 
     try {
-      const response = await fetch('/api/images/generate', {
+      const submitResp = await fetch('/api/images/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           accountKey: session.accountKey,
-          draft,
+          draft: { ...draft, textMode: activeTextMode, batchCount: activeBatchCount },
           modelId: selectedImageModel?.id,
           format,
+          textMode: activeTextMode,
+          count: activeBatchCount,
         }),
-        signal: controller.signal,
+        signal: submitController.signal,
       });
-      const rawText = await response.text();
-      let data: Record<string, unknown> = {};
+      window.clearTimeout(submitTimeoutId);
+
+      const submitRaw = await submitResp.text();
+      let submitData: Record<string, unknown> = {};
       try {
-        data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+        submitData = submitRaw ? (JSON.parse(submitRaw) as Record<string, unknown>) : {};
       } catch {
-        data = {};
+        submitData = {};
       }
-      if (data.quota) {
-        onQuotaUpdated(data.quota as ServerUserQuota);
+      if (submitData.quota) {
+        onQuotaUpdated(submitData.quota as ServerUserQuota);
       }
-      if (!response.ok) {
+      if (!submitResp.ok || typeof submitData.jobId !== 'string') {
         setErrorBanner({
           message:
-            (typeof data.message === 'string' && data.message) ||
-            `生图服务响应异常（HTTP ${response.status}），请检查后台生图模型配置或稍后重试。`,
+            (typeof submitData.message === 'string' && submitData.message) ||
+            `生图任务提交失败（HTTP ${submitResp.status}），请检查后台生图模型配置或稍后重试。`,
         });
         return;
       }
 
+      const jobId = submitData.jobId;
+      if (typeof submitData.stageText === 'string' && submitData.stageText) {
+        setImageStageText(submitData.stageText);
+      }
+
+      // Poll lightweight status endpoint every 1.5s; eliminates long-POST reverse-proxy drops
+      const maxWaitMs = resolvedCount > 1 ? 180_000 : 120_000;
+      const pollDeadline = Date.now() + maxWaitMs;
+      let consecutiveNetworkErrors = 0;
+      let data: Record<string, unknown> | null = null;
+
+      while (Date.now() < pollDeadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        if (!isMountedRef.current) return;
+
+        const pollController = new AbortController();
+        const pollTimeoutId = window.setTimeout(() => pollController.abort(), 12_000);
+        try {
+          const pollResp = await fetch(
+            `/api/images/jobs/${encodeURIComponent(jobId)}?accountKey=${encodeURIComponent(
+              session.accountKey
+            )}`,
+            {
+              method: 'GET',
+              cache: 'no-store',
+              signal: pollController.signal,
+            }
+          );
+          window.clearTimeout(pollTimeoutId);
+          const pollRaw = await pollResp.text();
+          let pollData: Record<string, unknown> = {};
+          try {
+            pollData = pollRaw ? (JSON.parse(pollRaw) as Record<string, unknown>) : {};
+          } catch {
+            pollData = {};
+          }
+
+          if (!pollResp.ok) {
+            if (pollResp.status >= 500 && consecutiveNetworkErrors < 5) {
+              consecutiveNetworkErrors += 1;
+              continue;
+            }
+            setErrorBanner({
+              message:
+                (typeof pollData.message === 'string' && pollData.message) ||
+                `生图状态查询异常（HTTP ${pollResp.status}），请稍后重试。`,
+            });
+            return;
+          }
+
+          consecutiveNetworkErrors = 0;
+          if (pollData.quota) {
+            onQuotaUpdated(pollData.quota as ServerUserQuota);
+          }
+          if (typeof pollData.stageText === 'string' && pollData.stageText) {
+            setImageStageText(pollData.stageText);
+          }
+
+          if (pollData.status === 'completed' && pollData.result && typeof pollData.result === 'object') {
+            data = pollData.result as Record<string, unknown>;
+            break;
+          }
+          if (pollData.status === 'failed') {
+            setErrorBanner({
+              message:
+                (typeof pollData.error === 'string' && pollData.error) ||
+                '生图服务执行失败，已自动退回本次额度。',
+            });
+            return;
+          }
+        } catch {
+          window.clearTimeout(pollTimeoutId);
+          consecutiveNetworkErrors += 1;
+          if (consecutiveNetworkErrors >= 6) {
+            setErrorBanner({
+              message: '生图进度查询连续多次网络中断，请刷新页面后重试或先使用「生成提示词」。',
+            });
+            return;
+          }
+        }
+      }
+
+      if (!data) {
+        setErrorBanner({
+          message: '生图耗时较长暂未完成，请稍后减少生成张数重试或先使用「生成提示词」。',
+        });
+        return;
+      }
+
+      if (data.quota) {
+        onQuotaUpdated(data.quota as ServerUserQuota);
+      }
+
       const createdAt = new Date().toLocaleString('zh-CN', { hour12: false });
-      const imgPayload = {
+      const resolvedTextMode: ImageTextMode =
+        data.textMode === 'overlay' ||
+        data.textMode === 'ai-title' ||
+        data.textMode === 'no-text'
+          ? data.textMode
+          : activeTextMode;
+      const overlayConfig = data.overlayConfig as TypographyOverlayConfig | undefined;
+      const images = Array.isArray(data.images)
+        ? (data.images as GeneratedImageItem[])
+        : undefined;
+      const promptItems = Array.isArray(data.promptItems)
+        ? (data.promptItems as Array<{ label: string; text: string }>)
+        : undefined;
+
+      const imgPayload: GeneratedImageArtifact = {
         imageUrl: data.imageUrl as string,
+        images,
         promptText: data.promptText as string,
+        compiledPrompt:
+          typeof data.compiledPrompt === 'string' ? data.compiledPrompt : undefined,
+        characterSheet:
+          typeof data.characterSheet === 'string' ? data.characterSheet : undefined,
+        usedVisualDirector: Boolean(data.usedVisualDirector),
+        seed: typeof data.seed === 'number' ? data.seed : undefined,
         modelLabel: (data.modelLabel as string) || selectedImageModel?.label || '站内生图',
         ratio: (data.ratio as string) || draft.ratio,
         createdAt,
+        textMode: resolvedTextMode,
+        overlayConfig,
       };
       setGeneratedImage(imgPayload);
+      setActiveResultView('image');
+      onGeneratedImageChanged?.(imgPayload);
       const record: PromptHistoryRecord = {
         id: `img_${Date.now()}`,
         type: 'image',
@@ -501,22 +669,41 @@ export function WorkbenchView({
         format,
         usedAi: true,
         promptText: imgPayload.promptText,
+        promptItems,
+        compiledPrompt: imgPayload.compiledPrompt,
+        characterSheet: imgPayload.characterSheet,
+        usedVisualDirector: imgPayload.usedVisualDirector,
+        seed: imgPayload.seed,
         imageUrl: imgPayload.imageUrl,
+        images: imgPayload.images,
         modelLabel: imgPayload.modelLabel,
-        draft: { ...draft, accentColorIds: [...draft.accentColorIds] },
+        textMode: imgPayload.textMode,
+        overlayConfig: imgPayload.overlayConfig,
+        draft: {
+          ...draft,
+          textMode: resolvedTextMode,
+          batchCount: activeBatchCount,
+          accentColorIds: [...draft.accentColorIds],
+        },
       };
       onPromptGenerated(record);
       appendSessionVersion({
         text: imgPayload.promptText,
+        promptItems,
         format,
         usedAi: true,
       });
       if (draft.styleId) {
         onRecordRecentStyle(draft.styleId);
       }
+      const producedCount = images?.length ?? 1;
       const nextTotalCredits = (data.quota as ServerUserQuota | undefined)?.totalCredits;
       onNotify(
-        `生图完成，剩余额度 ${nextTotalCredits ?? Math.max(0, totalCredits - 1)} 次`
+        `已生成 ${producedCount} 张成片（${
+          resolvedTextMode === 'no-text' ? '纯图无文字' : '文字已直接绘入图内'
+        }${imgPayload.usedVisualDirector ? ' · AI 视觉导演已对齐' : ''}），剩余额度 ${
+          nextTotalCredits ?? Math.max(0, totalCredits - producedCount)
+        } 次`
       );
       if (window.innerWidth < 1024) {
         resultPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -524,33 +711,69 @@ export function WorkbenchView({
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         setErrorBanner({
-          message: '生图请求超时，请检查后台模型配置或切换生成提示词。',
+          message: '生图任务提交超时，请检查网络连接或稍后重试。',
         });
       } else {
+        const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
         setErrorBanner({
-          message: '生图网络请求异常，请检查网络或切换生成提示词。',
+          message: `生图请求连接失败${detail}，请刷新页面重试或先使用「生成提示词」。`,
         });
       }
     } finally {
-      window.clearTimeout(timeoutId);
-      setIsGenerating(false);
+      window.clearTimeout(submitTimeoutId);
+      if (isMountedRef.current) {
+        setGeneratingKind(null);
+        setImageStageText('');
+      }
     }
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (mode === 'image') {
+    if (availableImageModels.length > 0 && totalCredits >= resolvedCount) {
       runImageGeneration();
       return;
     }
     runPromptGeneration(format);
   };
 
+  const activePromptItems = useMemo(() => {
+    if (lastPrompt?.promptItems && lastPrompt.promptItems.length > 0) {
+      return lastPrompt.promptItems;
+    }
+    if (lastPrompt?.text) {
+      return [{ label: '第 1 张', text: lastPrompt.text }];
+    }
+    return [];
+  }, [lastPrompt]);
+
+  const safePromptItemIndex = Math.min(
+    activePromptItemIndex,
+    Math.max(0, activePromptItems.length - 1)
+  );
+  const currentDisplayedPromptText =
+    activePromptItems.length > 1
+      ? activePromptItems[safePromptItemIndex]?.text ?? lastPrompt?.text ?? ''
+      : lastPrompt?.text ?? '';
+
   const handleQuickRefine = (refinementId: PromptRefinementId) => {
     if (!lastPrompt?.text) return;
     const option = PROMPT_REFINEMENT_OPTIONS.find((item) => item.id === refinementId);
-    const refined = applyQuickRefinementToPrompt(lastPrompt.text, refinementId, format);
-    if (refined === lastPrompt.text) {
+    const hasSeries = activePromptItems.length > 1;
+    let nextItems: Array<{ label: string; text: string }> | undefined;
+    let nextFullText: string;
+
+    if (hasSeries) {
+      nextItems = activePromptItems.map((item) => ({
+        ...item,
+        text: applyQuickRefinementToPrompt(item.text, refinementId, format),
+      }));
+      nextFullText = nextItems.map((item) => `【${item.label}】\n${item.text}`).join('\n\n---\n\n');
+    } else {
+      nextFullText = applyQuickRefinementToPrompt(lastPrompt.text, refinementId, format);
+    }
+
+    if (nextFullText === lastPrompt.text) {
       onNotify(`当前提示词已包含「${option?.label ?? '该微调'}」要求`, 'info');
       return;
     }
@@ -560,12 +783,14 @@ export function WorkbenchView({
       createdAt: new Date().toLocaleString('zh-CN', { hour12: false }),
       format,
       usedAi: lastPrompt.usedAi,
-      promptText: refined,
+      promptText: nextFullText,
+      promptItems: nextItems,
       draft: { ...draft, accentColorIds: [...draft.accentColorIds] },
     };
     onPromptGenerated(record);
     appendSessionVersion({
-      text: refined,
+      text: nextFullText,
+      promptItems: nextItems,
       format,
       usedAi: lastPrompt.usedAi,
     });
@@ -576,6 +801,7 @@ export function WorkbenchView({
   const handleSelectSessionVersion = (ver: SessionVersion) => {
     setActiveVersionId(ver.id);
     setFormat(ver.format);
+    setActivePromptItemIndex(0);
     onPromptGenerated({
       id: `edit_ver_${Date.now()}`,
       type: 'prompt',
@@ -583,6 +809,7 @@ export function WorkbenchView({
       format: ver.format,
       usedAi: ver.usedAi,
       promptText: ver.text,
+      promptItems: ver.promptItems,
       draft: { ...draft, accentColorIds: [...draft.accentColorIds] },
     });
     setCopied(false);
@@ -591,26 +818,37 @@ export function WorkbenchView({
   const handleSwitchResultFormat = (nextFormat: PromptFormat) => {
     setFormat(nextFormat);
     if (!draft.topic.trim() || !lastPrompt) return;
-    const structured = buildStructuredPrompt(draft, nextFormat, activeStyles);
+    const nextCount = activePromptItems.length > 1 ? activePromptItems.length : resolvedCount;
+    const nextItems = buildMultiPromptSeries(draft, nextFormat, nextCount, activeStyles);
+    const nextText =
+      nextItems.length > 1
+        ? nextItems.map((item) => `【${item.label}】\n${item.text}`).join('\n\n---\n\n')
+        : nextItems[0]?.text ?? buildStructuredPrompt(draft, nextFormat, activeStyles);
     const record: PromptHistoryRecord = {
       id: `edit_format_${Date.now()}`,
       type: 'prompt',
       createdAt: new Date().toLocaleString('zh-CN', { hour12: false }),
       format: nextFormat,
       usedAi: false,
-      promptText: structured,
+      promptText: nextText,
+      promptItems: nextItems,
       draft: { ...draft, accentColorIds: [...draft.accentColorIds] },
     };
     onPromptGenerated(record);
     setCopied(false);
   };
 
-  const handleCopyPrompt = async () => {
-    if (!lastPrompt?.text) return;
+  const handleCopyPrompt = async (copyAll = false) => {
+    const textToCopy = copyAll ? lastPrompt?.text : currentDisplayedPromptText;
+    if (!textToCopy) return;
     try {
-      await navigator.clipboard.writeText(lastPrompt.text);
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
-      onNotify('提示词已复制到剪贴板');
+      onNotify(
+        copyAll && activePromptItems.length > 1
+          ? `已复制全部 ${activePromptItems.length} 张提示词`
+          : '提示词已复制到剪贴板'
+      );
       window.setTimeout(() => setCopied(false), 2200);
     } catch {
       setErrorBanner({ message: '自动复制受限，请直接全选右侧文本框内容复制。' });
@@ -639,158 +877,31 @@ export function WorkbenchView({
           onSubmit={handleFormSubmit}
           className="flex min-w-0 flex-col border-b border-[var(--border)] bg-[var(--paper)] lg:sticky lg:top-16 lg:col-span-5 lg:h-[calc(100dvh-64px)] lg:border-b-0 lg:border-r"
         >
-          {/* Fixed Editor Header & Editorial Underline Mode Switch */}
-          <div className="shrink-0 border-b border-[var(--border)] px-4 pt-4 sm:px-5 md:px-6">
-            <div className="flex items-baseline justify-between gap-2">
-              <h1 className="font-editorial text-lg font-bold text-[var(--ink)] sm:text-xl">
-                把一句话，画成一幅画
+          {/* Fixed Editor Header */}
+          <div className="shrink-0 border-b border-[var(--border)] px-4 py-3 sm:px-5 md:px-6">
+            <div className="flex items-center justify-between gap-2">
+              <h1 className="font-editorial text-lg font-bold text-[var(--ink)]">
+                创作画案
               </h1>
-              <span className="font-tabular shrink-0 text-xs text-[var(--muted)] sm:text-[11px]">
-                ATELIER
-              </span>
-            </div>
-
-            <div className="mt-3 flex items-center justify-between gap-3">
-              <div
-                role="group"
-                aria-label="生成方式"
-                className="flex items-center gap-5 sm:gap-6"
-              >
+              <div className="flex shrink-0 items-center gap-3">
+                <span className="font-tabular hidden text-[11px] text-[var(--muted)] sm:inline">
+                  ATELIER
+                </span>
                 <button
                   type="button"
-                  aria-pressed={mode === 'prompt'}
-                  onClick={() => {
-                    userChangedModeRef.current = true;
-                    setMode('prompt');
-                    setErrorBanner(null);
-                  }}
-                  className={`-mb-px min-h-[40px] cursor-pointer whitespace-nowrap border-b-2 pb-2 text-[13px] font-semibold transition-colors sm:min-h-0 sm:pb-2.5 sm:text-xs ${
-                    mode === 'prompt'
-                      ? 'border-[var(--seal)] text-[var(--seal)]'
-                      : 'border-transparent text-[var(--ink-soft)] hover:text-[var(--ink)]'
-                  }`}
+                  onClick={() =>
+                    resultPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }
+                  className="shrink-0 cursor-pointer whitespace-nowrap text-xs font-medium text-[var(--seal)] hover:underline underline-offset-4 lg:hidden"
                 >
-                  生成提示词
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={mode === 'image'}
-                  onClick={() => {
-                    userChangedModeRef.current = true;
-                    setMode('image');
-                    setErrorBanner(null);
-                  }}
-                  className={`-mb-px min-h-[40px] cursor-pointer whitespace-nowrap border-b-2 pb-2 text-[13px] font-semibold transition-colors sm:min-h-0 sm:pb-2.5 sm:text-xs ${
-                    mode === 'image'
-                      ? 'border-[var(--seal)] text-[var(--seal)]'
-                      : 'border-transparent text-[var(--ink-soft)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  {availableImageModels.length > 0
-                    ? `生成图片 · 剩 ${totalCredits} 次`
-                    : '生成图片 · 待配置Key'}
+                  {lastPrompt || generatedImage ? '查看结果 ↓' : '灵感案例 ↓'}
                 </button>
               </div>
-
-              <button
-                type="button"
-                onClick={() =>
-                  resultPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                }
-                className="shrink-0 cursor-pointer whitespace-nowrap pb-2 text-xs font-medium text-[var(--seal)] hover:underline underline-offset-4 lg:hidden"
-              >
-                {lastPrompt || generatedImage ? '查看结果 ↓' : '灵感案例 ↓'}
-              </button>
             </div>
           </div>
 
           {/* Scrollable Form Fields */}
           <div className="subtle-scroll min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5 md:px-6">
-            {mode === 'image' && (
-              availableImageModels.length > 0 ? (
-                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] p-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label
-                      htmlFor="workbench-image-model"
-                      className="text-xs font-semibold text-[var(--ink)]"
-                    >
-                      服务端生图模型
-                    </label>
-                    <span className="font-tabular text-xs font-semibold text-[var(--seal)]">
-                      可用额度：{totalCredits} 次
-                    </span>
-                  </div>
-                  <select
-                    id="workbench-image-model"
-                    value={selectedImageModel?.id ?? ''}
-                    onChange={(e) => setSelectedModelId(e.target.value)}
-                    className="mt-2 w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)]"
-                  >
-                    {availableImageModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}（{m.modelName}）
-                      </option>
-                    ))}
-                  </select>
-                  <p className="mt-2 text-[11px] leading-relaxed text-[var(--muted)]">
-                    使用管理员托管密钥直连出图，每次消耗 1 次额度，生图失败自动退回。
-                  </p>
-                </div>
-              ) : (
-                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] p-4">
-                  <p className="font-editorial text-sm font-semibold text-[var(--ink)]">
-                    尚未配置可用的服务端生图模型 Key
-                  </p>
-                  <p className="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
-                    你的新用户赠送额度（<span className="font-tabular font-semibold">{totalCredits} 次</span>）已保留。管理员在后台「生图模型与 Key」配置通义千问 Qwen、即梦等密钥并启用后即可直接生图。
-                  </p>
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {isAdmin && onOpenSkillAdmin && (
-                      <button
-                        type="button"
-                        onClick={onOpenSkillAdmin}
-                        className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-3.5 py-2 text-xs font-semibold text-[#fbf9f4] hover:bg-[#2e2e2b]"
-                      >
-                        <span>前往后台配置 Key</span>
-                        <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={onToggleWaitlist}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] px-3.5 py-2 text-xs font-semibold transition-colors ${
-                        session.waitlistSubscribed
-                          ? 'border border-[var(--seal)] bg-[var(--accent-soft)] text-[var(--seal)]'
-                          : 'border border-[var(--border)] bg-[var(--paper)] text-[var(--ink)] hover:border-[var(--ink)]'
-                      }`}
-                    >
-                      {session.waitlistSubscribed ? (
-                        <>
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>已订阅上线提醒</span>
-                        </>
-                      ) : (
-                        <>
-                          <Bell className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>订阅模型上线提醒</span>
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        userChangedModeRef.current = true;
-                        setMode('prompt');
-                      }}
-                      className="cursor-pointer whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
-                    >
-                      切回生成提示词
-                    </button>
-                  </div>
-                </div>
-              )
-            )}
-
             {/* 1. Topic Textarea */}
             <div className="min-w-0">
               <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -802,7 +913,7 @@ export function WorkbenchView({
                 </label>
                 <span className="font-tabular shrink-0 text-xs text-[var(--muted)] sm:text-[11px]">
                   {draft.topic.length} 字
-                  <span className="hidden sm:inline"> · ⌘/Ctrl + Enter 生成</span>
+                  <span className="hidden sm:inline"> · ⌘/Ctrl + Enter</span>
                 </span>
               </div>
               <textarea
@@ -816,14 +927,14 @@ export function WorkbenchView({
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isGenerating) {
                     e.preventDefault();
-                    if (mode === 'image') {
+                    if (availableImageModels.length > 0 && totalCredits >= resolvedCount) {
                       runImageGeneration();
                     } else {
                       runPromptGeneration(format);
                     }
                   }
                 }}
-                placeholder="描述你的主题、希望表达的内容，或粘贴已有文案…"
+                placeholder="描述主体、动作、场景与氛围，例：窗边读书的少女与橘猫…"
                 className="w-full resize-y rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base leading-relaxed text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
               />
             </div>
@@ -881,9 +992,7 @@ export function WorkbenchView({
                   <span className="text-[13px] font-semibold text-[var(--ink)] sm:text-xs">
                     画面感觉
                   </span>
-                  <span className="text-xs text-[var(--muted)] sm:text-[11px]">
-                    均为可选 · 留空自动发挥
-                  </span>
+                  <span className="text-xs text-[var(--muted)] sm:text-[11px]">可选</span>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <button
@@ -918,11 +1027,11 @@ export function WorkbenchView({
                       >
                         <LayoutSchematic
                           layout={selectedLayout}
-                          className="h-11 w-11 shrink-0 rounded-[2px] p-0.5"
+                          className="h-10 w-10 shrink-0 rounded-[2px] p-0.5"
                         />
                         <div className="min-w-0 flex-1">
                           <span className="block truncate text-xs text-[var(--muted)] sm:text-[11px]">
-                            版式结构 · 已锁定
+                            版式 · {selectedLayout.id}
                           </span>
                           <span className="block truncate text-[13px] font-semibold text-[var(--ink)] sm:text-xs">
                             {selectedLayout.title}
@@ -946,15 +1055,15 @@ export function WorkbenchView({
                       onClick={() => setPickerSlot('layout')}
                       className="flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[4px] border border-dashed border-[#cfc9bc] bg-[var(--bg)] p-2 text-left transition-colors hover:border-[var(--ink)] hover:bg-[var(--paper)] sm:gap-3"
                     >
-                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[2px] border border-dashed border-[#d6d0c3] bg-[var(--paper)] text-[var(--muted)]">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[2px] border border-dashed border-[#d6d0c3] bg-[var(--paper)] text-[var(--muted)]">
                         <LayoutGrid className="h-4 w-4" aria-hidden="true" />
                       </div>
                       <div className="min-w-0 flex-1">
                         <span className="block truncate text-xs text-[var(--muted)] sm:text-[11px]">
-                          版式结构（可选）
+                          版式
                         </span>
                         <span className="block truncate text-[13px] font-medium text-[var(--ink-soft)] sm:text-xs">
-                          自由构图 · 随文案自动留白排版
+                          自由构图
                         </span>
                       </div>
                       <span className="shrink-0 text-xs font-medium text-[var(--seal)]">指定</span>
@@ -971,14 +1080,11 @@ export function WorkbenchView({
                     >
                       <StyleArtwork
                         style={selectedStyle}
-                        className="h-11 w-11 shrink-0 rounded-[2px]"
+                        className="h-10 w-10 shrink-0 rounded-[2px]"
                       />
                       <div className="min-w-0 flex-1">
                         <span className="block truncate text-xs text-[var(--muted)] sm:text-[11px]">
-                          画风材质 · {selectedStyle.id}
-                          {selectedStyle.recommendedKinds.includes(draft.kind)
-                            ? ` · 适配${selectedPurpose.label}`
-                            : ' · 跨场景自选'}
+                          画风 · {selectedStyle.id}
                         </span>
                         <span className="block truncate text-[13px] font-semibold text-[var(--ink)] sm:text-xs">
                           {selectedStyle.title}
@@ -1002,15 +1108,15 @@ export function WorkbenchView({
                     onClick={() => setPickerSlot('style')}
                     className="flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[4px] border border-dashed border-[#cfc9bc] bg-[var(--bg)] p-2 text-left transition-colors hover:border-[var(--ink)] hover:bg-[var(--paper)] sm:gap-3"
                   >
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[2px] border border-dashed border-[#d6d0c3] bg-[var(--paper)] text-[var(--muted)]">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[2px] border border-dashed border-[#d6d0c3] bg-[var(--paper)] text-[var(--muted)]">
                       <Sparkles className="h-4 w-4" aria-hidden="true" />
                     </div>
                     <div className="min-w-0 flex-1">
                       <span className="block truncate text-xs text-[var(--muted)] sm:text-[11px]">
-                        画风材质（可选）
+                        画风
                       </span>
                       <span className="block truncate text-[13px] font-medium text-[var(--ink-soft)] sm:text-xs">
-                        自由发挥 · 顺应主题意境自然呈现
+                        自由发挥
                       </span>
                     </div>
                     <span className="shrink-0 text-xs font-medium text-[var(--seal)]">指定</span>
@@ -1026,14 +1132,14 @@ export function WorkbenchView({
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left sm:gap-3"
                     >
                       <div
-                        className="flex h-11 w-11 shrink-0 flex-col overflow-hidden rounded-[2px] border border-black/10"
+                        className="flex h-10 w-10 shrink-0 flex-col overflow-hidden rounded-[2px] border border-black/10"
                         aria-hidden="true"
                       >
                         <span
                           className="w-full flex-1"
                           style={{ backgroundColor: selectedPrimaryColor?.hex ?? '#F4F1EA' }}
                         />
-                        <div className="flex h-3 w-full">
+                        <div className="flex h-2.5 w-full">
                           {selectedAccentColors.length > 0 ? (
                             selectedAccentColors.map((ac) => (
                               <span
@@ -1055,7 +1161,7 @@ export function WorkbenchView({
 
                       <div className="min-w-0 flex-1">
                         <span className="block truncate text-xs text-[var(--muted)] sm:text-[11px]">
-                          色彩搭配 · 主色与点缀色
+                          配色
                         </span>
                         <span className="block truncate text-[13px] font-semibold text-[var(--ink)] sm:text-xs">
                           {selectedPrimaryColor ? selectedPrimaryColor.name : '跟随画风原色'}
@@ -1084,15 +1190,15 @@ export function WorkbenchView({
                     onClick={() => setPickerSlot('color')}
                     className="flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[4px] border border-dashed border-[#cfc9bc] bg-[var(--bg)] p-2 text-left transition-colors hover:border-[var(--ink)] hover:bg-[var(--paper)] sm:gap-3"
                   >
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[2px] border border-dashed border-[#d6d0c3] bg-[var(--paper)] text-[var(--muted)]">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[2px] border border-dashed border-[#d6d0c3] bg-[var(--paper)] text-[var(--muted)]">
                       <Palette className="h-4 w-4" aria-hidden="true" />
                     </div>
                     <div className="min-w-0 flex-1">
                       <span className="block truncate text-xs text-[var(--muted)] sm:text-[11px]">
-                        色彩搭配（可选 · 主色与点缀色）
+                        配色
                       </span>
                       <span className="block truncate text-[13px] font-medium text-[var(--ink-soft)] sm:text-xs">
-                        跟随画风原色（不强行偏色）
+                        跟随画风原色
                       </span>
                     </div>
                     <span className="shrink-0 text-xs font-medium text-[var(--seal)]">搭配</span>
@@ -1101,8 +1207,8 @@ export function WorkbenchView({
               </div>
             </div>
 
-            {/* 5. Aspect Ratio Picker + Engine Toggle */}
-            <div className="min-w-0 space-y-3">
+            {/* 5. Aspect Ratio Picker + Batch Generation Count + Compact Model Selector */}
+            <div className="min-w-0 space-y-3.5">
               <div>
                 <div className="mb-1.5 flex items-center justify-between gap-2">
                   <span className="shrink-0 text-[13px] font-semibold text-[var(--ink)] sm:text-xs">
@@ -1155,17 +1261,148 @@ export function WorkbenchView({
                   })}
                 </div>
               </div>
+
+              {/* Generation Count Selector (默认 / 1张 / 2张 / 3张 / 4张) */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[13px] font-semibold text-[var(--ink)] sm:text-xs">
+                    生成张数
+                  </span>
+                  <span className="min-w-0 truncate text-xs text-[var(--muted)] sm:text-[11px]">
+                    {GENERATION_COUNT_OPTIONS.find((opt) => opt.value === activeBatchCount)?.hint ??
+                      '自动按当前场景输出 1 张'}
+                  </span>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="选择生成张数"
+                  className="grid grid-cols-5 gap-1.5"
+                >
+                  {GENERATION_COUNT_OPTIONS.map((opt) => {
+                    const active = activeBatchCount === opt.value;
+                    return (
+                      <button
+                        key={String(opt.value)}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => onChangeDraft({ ...draft, batchCount: opt.value })}
+                        className={`font-tabular min-h-[38px] cursor-pointer whitespace-nowrap rounded-[4px] border px-2 py-1.5 text-xs font-semibold transition-colors sm:min-h-0 ${
+                          active
+                            ? 'border-[var(--seal)] bg-[var(--accent-soft)] text-[var(--seal)]'
+                            : 'border-[var(--border)] bg-[var(--paper)] text-[var(--ink-soft)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Compact Server Image Model Selector */}
+              {availableImageModels.length > 0 ? (
+                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="workbench-image-model"
+                      className="text-xs font-semibold text-[var(--ink)]"
+                    >
+                      生图模型
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span className="font-tabular text-[11px] font-semibold text-[var(--seal)]">
+                        剩余 {totalCredits} 积分
+                      </span>
+                      {onOpenRecharge && (
+                        <button
+                          type="button"
+                          onClick={onOpenRecharge}
+                          className="cursor-pointer whitespace-nowrap text-[11px] font-semibold text-[#1677FF] hover:underline underline-offset-2"
+                        >
+                          支付宝充值 ↗
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <select
+                    id="workbench-image-model"
+                    value={selectedImageModel?.id ?? ''}
+                    onChange={(e) => setSelectedModelId(e.target.value)}
+                    className="mt-1.5 w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)]"
+                  >
+                    {availableImageModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}（{m.modelName}）
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-xs">
+                  <span className="text-[var(--ink-soft)]">
+                    生图模型待配置（剩 <strong className="font-tabular">{totalCredits}</strong> 积分）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {onOpenRecharge && (
+                      <button
+                        type="button"
+                        onClick={onOpenRecharge}
+                        className="cursor-pointer whitespace-nowrap font-semibold text-[#1677FF] hover:underline underline-offset-2"
+                      >
+                        支付宝充值
+                      </button>
+                    )}
+                    {isAdmin && onOpenSkillAdmin ? (
+                      <button
+                        type="button"
+                        onClick={onOpenSkillAdmin}
+                        className="cursor-pointer whitespace-nowrap font-semibold text-[var(--seal)] hover:underline underline-offset-2"
+                      >
+                        去配置 Key ↗
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={onToggleWaitlist}
+                        className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap font-medium text-[var(--ink)] hover:text-[var(--seal)]"
+                      >
+                        {session.waitlistSubscribed ? (
+                          <>
+                            <Check className="h-3 w-3 text-[var(--seal)]" aria-hidden="true" />
+                            <span>已订阅上线提醒</span>
+                          </>
+                        ) : (
+                          <>
+                            <Bell className="h-3 w-3" aria-hidden="true" />
+                            <span>订阅生图提醒</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Sticky Footer Action Bar */}
+          {/* Sticky Footer Action Bar: Side-by-Side 生成提示词 & 生成图片 */}
           <div className="min-w-0 shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-4 py-3.5 sm:px-5 md:px-6">
             {errorBanner && (
               <div
                 role="alert"
-                className="mb-3 rounded-[4px] border border-[var(--seal)]/30 bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--seal)]"
+                className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--seal)]/30 bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--seal)]"
               >
-                <p>{errorBanner.message}</p>
+                <p className="min-w-0 flex-1">{errorBanner.message}</p>
+                {onOpenRecharge && (errorBanner.message.includes('额度') || errorBanner.message.includes('积分')) && (
+                  <button
+                    type="button"
+                    onClick={onOpenRecharge}
+                    className="shrink-0 cursor-pointer rounded-[3px] bg-[#1677FF] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0e62db]"
+                  >
+                    立即充值积分
+                  </button>
+                )}
               </div>
             )}
 
@@ -1173,60 +1410,56 @@ export function WorkbenchView({
               title={conditionSummary}
               className="mb-2 truncate text-xs font-medium text-[var(--ink-soft)] sm:text-[11px]"
             >
-              当前条件：{conditionSummary}
+              当前条件：{conditionSummary} · {activeBatchCount === 'auto' ? '默认 1 张' : `${resolvedCount} 张`}
             </p>
 
-            {mode === 'prompt' ? (
-              <button
-                type="submit"
-                disabled={isGenerating}
-                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-[4px] bg-[var(--ink)] px-5 py-3 text-sm font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b] disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {isGenerating ? (
-                  <>
-                    <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>正在生成…</span>
-                  </>
-                ) : (
-                  <>
-                    <span>生成提示词</span>
-                    <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
-                  </>
-                )}
-              </button>
-            ) : availableImageModels.length > 0 ? (
-              <button
-                type="submit"
-                disabled={isGenerating || totalCredits < 1}
-                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-[4px] bg-[var(--seal)] px-5 py-3 text-sm font-semibold text-white transition-colors hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                {isGenerating ? (
-                  <>
-                    <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    <span>正在调用 {selectedImageModel?.label ?? '生图模型'} 绘制…</span>
-                  </>
-                ) : totalCredits < 1 ? (
-                  <span>生图额度已用完（可在账户页兑换补充）</span>
-                ) : (
-                  <>
-                    <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    <span>生成图片（消耗 1 次 · 剩 {totalCredits} 次）</span>
-                  </>
-                )}
-              </button>
-            ) : (
+            <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  userChangedModeRef.current = true;
-                  setMode('prompt');
-                }}
-                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-[4px] border border-[var(--ink)] bg-[var(--paper)] px-5 py-3 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--light)]"
+                onClick={() => runPromptGeneration(format)}
+                disabled={isGenerating}
+                className="flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--ink)] bg-[var(--paper)] px-3 py-2.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--ink)] hover:text-[#fbf9f4] disabled:cursor-not-allowed disabled:opacity-55 sm:text-[13px]"
               >
-                <span>待配置生图模型 Key · 切换生成提示词</span>
-                <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+                {generatingKind === 'prompt' ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    <span>正在出稿…</span>
+                  </>
+                ) : (
+                  <>
+                    <span>生成提示词{resolvedCount > 1 ? ` (${resolvedCount}张)` : ''}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </>
+                )}
               </button>
-            )}
+
+              <button
+                type="button"
+                onClick={runImageGeneration}
+                disabled={
+                  isGenerating || availableImageModels.length === 0 || totalCredits < resolvedCount
+                }
+                className="flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--seal)] px-3 py-2.5 text-xs font-semibold text-white transition-colors hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-55 sm:text-[13px]"
+              >
+                {generatingKind === 'image' ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    <span>绘制中…</span>
+                  </>
+                ) : availableImageModels.length === 0 ? (
+                  <span>生成图片（待配置）</span>
+                ) : totalCredits < resolvedCount ? (
+                  <span>额度不足（剩 {totalCredits} 次）</span>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      生成图片{resolvedCount > 1 ? ` ${resolvedCount}张` : ''} · 耗{resolvedCount}次
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </form>
 
@@ -1239,19 +1472,55 @@ export function WorkbenchView({
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border)] pb-3.5 sm:pb-4">
             <div className="min-w-0">
               <h2 className="font-editorial text-base font-bold text-[var(--ink)]">
-                {mode === 'image' ? '创作画案与生图成片' : '创作画案与提示词稿'}
+                {activeResultView === 'image' && generatedImage
+                  ? '生图成片'
+                  : lastPrompt
+                  ? '提示词稿'
+                  : '作品预览'}
               </h2>
               <p className="mt-0.5 text-xs leading-relaxed text-[var(--muted)]">
-                {mode === 'image'
-                  ? generatedImage
-                    ? `由「${generatedImage.modelLabel}」生成 · ${generatedImage.ratio} · ${generatedImage.createdAt}`
-                    : '在左侧选定主题与画面条件后，点击生成图片即可直出成片（每人初始 5 次额度）'
+                {activeResultView === 'image' && generatedImage
+                  ? `${generatedImage.modelLabel} · ${generatedImage.ratio} · ${generatedImage.createdAt}`
                   : lastPrompt
-                  ? `结构化模板生成 · ${conditionSummary}`
-                  : '在左侧选定主题与画面条件后，点击生成即可输出专业提示词'}
+                  ? conditionSummary
+                  : '在左侧输入主题后点击底部按钮创作'}
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-3">
+              {generatedImage && lastPrompt && (
+                <div
+                  role="tablist"
+                  aria-label="切换查看成片或提示词"
+                  className="inline-flex rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeResultView === 'image'}
+                    onClick={() => setActiveResultView('image')}
+                    className={`cursor-pointer whitespace-nowrap rounded-[3px] px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      activeResultView === 'image'
+                        ? 'bg-[var(--ink)] text-[#fbf9f4]'
+                        : 'text-[var(--ink-soft)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    生图成片
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeResultView === 'prompt'}
+                    onClick={() => setActiveResultView('prompt')}
+                    className={`cursor-pointer whitespace-nowrap rounded-[3px] px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      activeResultView === 'prompt'
+                        ? 'bg-[var(--ink)] text-[#fbf9f4]'
+                        : 'text-[var(--ink-soft)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    提示词稿
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() =>
@@ -1274,21 +1543,26 @@ export function WorkbenchView({
 
           {isGenerating ? (
             <div
-              aria-label={mode === 'image' ? '正在生成图片' : '正在生成提示词'}
+              aria-label={generatingKind === 'image' ? '正在生成图片' : '正在生成提示词'}
               className="mt-4 flex flex-1 flex-col justify-between rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5"
             >
               <div className="space-y-4">
                 <div className="flex items-center gap-2 text-xs font-medium text-[var(--seal)]">
                   <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                   <span>
-                    {mode === 'image'
-                      ? `正在调用「${selectedImageModel?.label ?? '生图模型'}」绘制作品…`
-                      : '正在为你融合场景构图、画风笔触与光影细节…'}
+                    {generatingKind === 'image'
+                      ? imageStageText ||
+                        `正在调用「${selectedImageModel?.label ?? '生图模型'}」绘制${
+                          resolvedCount > 1 ? ` ${resolvedCount} 张组图` : '作品'
+                        }…`
+                      : `正在为你融合场景构图、画风笔触与光影细节${
+                          resolvedCount > 1 ? `（共 ${resolvedCount} 张）` : ''
+                        }…`}
                   </span>
                 </div>
-                {mode === 'image' ? (
-                  <div className="animate-paper-breathe flex aspect-[4/3] w-full items-center justify-center rounded-[4px] border border-[var(--border)] bg-[#ebe6dc] text-xs text-[var(--muted)]">
-                    正在融合当前画风 Skill 与版式构图绘制中…
+                {generatingKind === 'image' ? (
+                  <div className="animate-paper-breathe flex aspect-[4/3] w-full items-center justify-center rounded-[4px] border border-[var(--border)] bg-[#ebe6dc] px-4 text-center text-xs text-[var(--muted)]">
+                    {imageStageText || '正在融合当前画风 Skill 与版式留白绘制中…'}
                   </div>
                 ) : (
                   <>
@@ -1306,79 +1580,35 @@ export function WorkbenchView({
                 )}
               </div>
               <p className="pt-4 text-xs text-[var(--muted)] sm:text-[11px]">
-                {mode === 'image'
+                {generatingKind === 'image'
                   ? '完成后将自动保存成片至「任务记录」，如调用异常将自动退回额度'
                   : '完成后将自动写入本轮版本对比记录'}
               </p>
             </div>
-          ) : mode === 'image' && generatedImage ? (
-            <div className="mt-4 flex flex-1 flex-col gap-4">
-              <div className="overflow-hidden rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-3">
-                <img
-                  src={generatedImage.imageUrl}
-                  alt={draft.topic || '生成插画作品'}
-                  className="mx-auto max-h-[540px] w-full rounded-[2px] object-contain"
-                />
-              </div>
-
-              <div className="rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-4">
-                <p className="text-xs font-semibold text-[var(--ink)]">本次生图所用提示词</p>
-                <p className="mt-1.5 max-h-28 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-[var(--ink-soft)]">
-                  {generatedImage.promptText}
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <span className="text-xs text-[var(--muted)]">
-                  {generatedImage.modelLabel} · 消耗 1 次 · 剩余 {totalCredits} 次
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleOpenSaveCurrentTemplate}
-                    className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
-                  >
-                    <BookmarkPlus className="h-3.5 w-3.5 text-[var(--seal)]" aria-hidden="true" />
-                    <span>保存模板</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      userChangedModeRef.current = true;
-                      setMode('prompt');
-                    }}
-                    className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
-                  >
-                    <span>转去微调提示词</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={runImageGeneration}
-                    disabled={isGenerating || totalCredits < 1}
-                    className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>重新绘制（消耗 1 次）</span>
-                  </button>
-                  <a
-                    href={generatedImage.imageUrl}
-                    download={`handraw-${Date.now()}.png`}
-                    className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[var(--seal)]"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>下载成片</span>
-                  </a>
-                </div>
-              </div>
-            </div>
-          ) : mode === 'image' || !lastPrompt ? (
+          ) : activeResultView === 'image' && generatedImage ? (
+            <ImageOverlayStudio
+              artifact={generatedImage}
+              resolvedCount={resolvedCount}
+              totalCredits={totalCredits}
+              isGenerating={isGenerating}
+              onSaveTemplate={handleOpenSaveCurrentTemplate}
+              onViewPrompt={() => {
+                if (lastPrompt) {
+                  setActiveResultView('prompt');
+                } else {
+                  runPromptGeneration(format);
+                }
+              }}
+              onRegenerate={runImageGeneration}
+            />
+          ) : !lastPrompt ? (
             <div className="flex flex-1 flex-col justify-center py-6 sm:py-8">
               <div className="mx-auto max-w-lg text-center">
                 <h3 className="font-editorial text-xl font-bold text-[var(--ink)]">
-                  从一句话开始，或直接试试精选案例
+                  精选灵感案例
                 </h3>
-                <p className="mt-1.5 text-sm leading-relaxed text-[var(--muted)] text-balance">
-                  点击下方任一案例即可一键填入画案，生成提示词后可保存为个人常用模板。
+                <p className="mt-1 text-xs text-[var(--muted)]">
+                  点击一键填入画案，可直接生成提示词或出图
                 </p>
               </div>
 
@@ -1475,6 +1705,35 @@ export function WorkbenchView({
                 )}
               </div>
 
+              {/* Multi-Prompt Series Frame Selector */}
+              {activePromptItems.length > 1 && (
+                <div
+                  role="tablist"
+                  aria-label="组图提示词分张切换"
+                  className="mt-3 flex flex-wrap items-center gap-1.5"
+                >
+                  {activePromptItems.map((item, idx) => {
+                    const active = idx === safePromptItemIndex;
+                    return (
+                      <button
+                        key={`${item.label}-${idx}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setActivePromptItemIndex(idx)}
+                        className={`cursor-pointer whitespace-nowrap rounded-[3px] border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          active
+                            ? 'border-[var(--seal)] bg-[var(--accent-soft)] text-[var(--seal)]'
+                            : 'border-[var(--border)] bg-[var(--paper)] text-[var(--ink-soft)] hover:border-[var(--ink)] hover:text-[var(--ink)]'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               {/* Quick Visual Refinement Strip */}
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
                 <span className="text-xs font-medium text-[var(--muted)] sm:text-[11px]">
@@ -1497,18 +1756,38 @@ export function WorkbenchView({
               </label>
               <textarea
                 id="prompt-output"
-                value={lastPrompt.text}
-                onChange={(e) =>
-                  onPromptGenerated({
-                    id: `edit_${Date.now()}`,
-                    type: 'prompt',
-                    createdAt: new Date().toLocaleString('zh-CN', { hour12: false }),
-                    format,
-                    usedAi: lastPrompt.usedAi,
-                    promptText: e.target.value,
-                    draft,
-                  })
-                }
+                value={currentDisplayedPromptText}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  if (activePromptItems.length > 1) {
+                    const nextItems = activePromptItems.map((item, idx) =>
+                      idx === safePromptItemIndex ? { ...item, text: nextVal } : item
+                    );
+                    const combined = nextItems
+                      .map((item) => `【${item.label}】\n${item.text}`)
+                      .join('\n\n---\n\n');
+                    onPromptGenerated({
+                      id: `edit_${Date.now()}`,
+                      type: 'prompt',
+                      createdAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+                      format,
+                      usedAi: lastPrompt.usedAi,
+                      promptText: combined,
+                      promptItems: nextItems,
+                      draft,
+                    });
+                  } else {
+                    onPromptGenerated({
+                      id: `edit_${Date.now()}`,
+                      type: 'prompt',
+                      createdAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+                      format,
+                      usedAi: lastPrompt.usedAi,
+                      promptText: nextVal,
+                      draft,
+                    });
+                  }
+                }}
                 rows={11}
                 className="subtle-scroll mt-3 w-full flex-1 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-4 text-base leading-7 text-[var(--ink)] sm:text-sm"
               />
@@ -1518,7 +1797,11 @@ export function WorkbenchView({
                 <div className="flex items-center gap-2 text-xs text-[var(--muted)]">
                   <span>{FORMAT_OPTIONS.find((o) => o.id === format)?.hint}</span>
                   <span aria-hidden="true">·</span>
-                  <span>消耗 0 次</span>
+                  <span>
+                    {activePromptItems.length > 1
+                      ? `共 ${activePromptItems.length} 张 · 消耗 0 次`
+                      : '消耗 0 次'}
+                  </span>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1537,7 +1820,7 @@ export function WorkbenchView({
                     className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
                   >
                     <RefreshCw
-                      className={`h-3.5 w-3.5 ${isGenerating ? 'animate-spin' : ''}`}
+                      className={`h-3.5 w-3.5 ${generatingKind === 'prompt' ? 'animate-spin' : ''}`}
                       aria-hidden="true"
                     />
                     <span>重新生成</span>
@@ -1550,9 +1833,19 @@ export function WorkbenchView({
                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>导出 TXT</span>
                   </button>
+                  {activePromptItems.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopyPrompt(true)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
+                    >
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>复制全部 {activePromptItems.length} 张</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={handleCopyPrompt}
+                    onClick={() => handleCopyPrompt(false)}
                     className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[var(--seal)]"
                   >
                     {copied ? (
@@ -1563,7 +1856,11 @@ export function WorkbenchView({
                     ) : (
                       <>
                         <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>复制提示词</span>
+                        <span>
+                          {activePromptItems.length > 1
+                            ? `复制第 ${safePromptItemIndex + 1} 张`
+                            : '复制提示词'}
+                        </span>
                       </>
                     )}
                   </button>

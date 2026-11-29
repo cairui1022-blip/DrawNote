@@ -120,14 +120,102 @@ export interface ColorPaletteItem {
   mood: string;
 }
 
+export type ImageTextMode = 'overlay' | 'ai-title' | 'no-text';
+
+export type GenerationCountOption = 'auto' | 1 | 2 | 3 | 4;
+
+export type OverlayPreset =
+  | 'editorial-top'
+  | 'magazine-bottom'
+  | 'split-left'
+  | 'infographic-cards'
+  | 'comic-caption'
+  | 'minimal-center';
+
+export type StyleOrnamentKind =
+  | 'hairline'
+  | 'double-rule'
+  | 'seal-dot'
+  | 'quote-mark'
+  | 'index-line'
+  | 'none';
+
+export interface StyleTypographyProfile {
+  label: string;
+  fontFamily: string;
+  headlineWeight: number;
+  subtitleWeight: number;
+  letterSpacingRatio: number;
+  ornament: StyleOrnamentKind;
+  inkDark: string;
+  inkLight: string;
+  accentHex: string;
+  outlineWidthRatio: number;
+  softShadowBlur: number;
+}
+
+export interface ExtractedCopySpec {
+  headline: string;
+  subtitle: string;
+  bullets: string[];
+  bubbles: string[];
+  visualScene: string;
+}
+
+export interface TypographyOverlayConfig {
+  enabled: boolean;
+  preset: OverlayPreset;
+  layoutTitle?: string;
+  layoutSchematic?: LayoutSchematicKind;
+  styleProfile: StyleTypographyProfile;
+  headline: string;
+  subtitle: string;
+  items: string[];
+  kicker?: string;
+}
+
+export interface InImageTextBinding {
+  text: string;
+  placement: string;
+  styleHint?: string;
+}
+
+export interface GeneratedImageItem {
+  imageUrl: string;
+  compiledPrompt?: string;
+  sceneBeat?: string;
+  inImageTexts?: InImageTextBinding[];
+  overlayConfig?: TypographyOverlayConfig;
+  variationLabel?: string;
+}
+
+export interface GeneratedImageArtifact {
+  imageUrl: string;
+  images?: GeneratedImageItem[];
+  promptText: string;
+  compiledPrompt?: string;
+  characterSheet?: string;
+  usedVisualDirector?: boolean;
+  seed?: number;
+  modelLabel: string;
+  ratio: string;
+  createdAt: string;
+  textMode: ImageTextMode;
+  overlayConfig?: TypographyOverlayConfig;
+}
+
 export interface CreationDraft {
   kind: PurposeKind;
   topic: string;
+  characterAnchor?: string;
+  customImageText?: string;
   layoutId: string;
   styleId: string;
   primaryColorId: string;
   accentColorIds: string[];
   ratio: string;
+  textMode?: ImageTextMode;
+  batchCount?: GenerationCountOption;
 }
 
 export interface PromptHistoryRecord {
@@ -137,8 +225,16 @@ export interface PromptHistoryRecord {
   format: PromptFormat;
   usedAi: boolean;
   promptText: string;
+  promptItems?: Array<{ label: string; text: string }>;
+  compiledPrompt?: string;
+  characterSheet?: string;
+  usedVisualDirector?: boolean;
+  seed?: number;
   imageUrl?: string;
+  images?: GeneratedImageItem[];
   modelLabel?: string;
+  textMode?: ImageTextMode;
+  overlayConfig?: TypographyOverlayConfig;
   draft: CreationDraft;
 }
 
@@ -164,11 +260,14 @@ export interface UserTemplate {
     primaryColorId: string;
     accentColorIds: string[];
     ratio: string;
+    batchCount?: GenerationCountOption;
+    characterAnchor?: string;
     topicPrefix?: string;
   };
 }
 
-export type AuthMethod = 'email' | 'username';
+export type AuthMethod = 'email' | 'phone';
+export type LegacyAuthMethod = AuthMethod | 'username';
 
 export interface CreditLogEntry {
   id: string;
@@ -183,6 +282,7 @@ export interface UserSession {
   authType: AuthMethod;
   displayName: string;
   email?: string;
+  phone?: string;
   username?: string;
   creditsGift: number;
   creditsRedeem: number;
@@ -240,13 +340,193 @@ export interface ImageModelUpsertInput {
 
 export interface ServerUserQuota {
   accountKey: string;
+  displayName?: string;
+  authType?: LegacyAuthMethod;
   creditsGift: number;
   creditsRedeem: number;
   creditsPaid: number;
   totalCredits: number;
   usedCount: number;
+  promptCount?: number;
+  imageSuccessCount?: number;
+  loginCount?: number;
+  createdAt?: string;
+  lastActiveAt?: string;
   redeemedCodes: string[];
   creditLogs: CreditLogEntry[];
 }
+
+export interface AdminUserSummary {
+  accountKey: string;
+  displayName: string;
+  authType: LegacyAuthMethod;
+  email?: string;
+  phone?: string;
+  hasPassword?: boolean;
+  emailVerified?: boolean;
+  disabled?: boolean;
+  creditsGift: number;
+  creditsRedeem: number;
+  creditsPaid: number;
+  totalCredits: number;
+  usedCount: number;
+  imageSuccessCount: number;
+  promptCount: number;
+  loginCount: number;
+  redeemedCodes: string[];
+  createdAt: string;
+  lastActiveAt: string;
+  creditLogs: CreditLogEntry[];
+}
+
+export interface AdminUsersOverview {
+  totalUsers: number;
+  activeTodayUsers: number;
+  emailRegisteredUsers: number;
+  phoneRegisteredUsers: number;
+  disabledUsers: number;
+  totalImagesGenerated: number;
+  totalPromptsGenerated: number;
+  totalRemainingCredits: number;
+  totalCodeRedemptions: number;
+  users: AdminUserSummary[];
+}
+
+export interface RedeemCodeRedemption {
+  accountKey: string;
+  displayName: string;
+  redeemedAt: string;
+}
+
+export interface RedeemCodeRecord {
+  code: string;
+  credits: number;
+  maxUses: number;
+  usedCount: number;
+  enabled: boolean;
+  note: string;
+  createdAt: string;
+  expiresAt?: string;
+  createdBy: string;
+  redemptions: RedeemCodeRedemption[];
+}
+
+export interface CreateRedeemCodesInput {
+  count?: number;
+  credits?: number;
+  maxUses?: number;
+  prefix?: string;
+  note?: string;
+  expiresAt?: string;
+  createdBy?: string;
+}
+
+export type EmailProviderType = 'none' | 'smtp' | 'resend';
+
+export type AlipayMode = 'demo' | 'sandbox' | 'live';
+
+export interface CreditPlan {
+  id: string;
+  name: string;
+  subtitle: string;
+  credits: number;
+  bonusCredits: number;
+  amountFen: number;
+  priceYuan: string;
+  unitPriceLabel: string;
+  badge?: string;
+  recommended?: boolean;
+}
+
+export type PaymentOrderStatus = 'pending' | 'paid' | 'closed';
+
+export interface PaymentOrderRecord {
+  orderNo: string;
+  accountKey: string;
+  displayName: string;
+  planId: string;
+  planName: string;
+  credits: number;
+  amountFen: number;
+  priceYuan: string;
+  channel: 'alipay';
+  mode: AlipayMode;
+  status: PaymentOrderStatus;
+  alipayTradeNo?: string;
+  createdAt: string;
+  paidAt?: string;
+}
+
+export interface PublicSystemSettings {
+  siteName: string;
+  defaultAuthTab: AuthMethod;
+  allowRegistration: boolean;
+  allowGuestUsernameLogin: boolean;
+  requireEmailVerification: boolean;
+  emailDeliveryReady: boolean;
+  defaultFreeCredits: number;
+  maxBatchCount: number;
+  announcementEnabled: boolean;
+  announcementText: string;
+  alipayMode: AlipayMode;
+  alipayConfigured: boolean;
+}
+
+export interface AdminSystemSettings extends PublicSystemSettings {
+  emailProvider: EmailProviderType;
+  emailFromName: string;
+  emailFromAddress: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  hasSmtpPass: boolean;
+  smtpPassMasked: string;
+  hasResendApiKey: boolean;
+  resendApiKeyMasked: string;
+  alipayAppId: string;
+  alipayGatewayUrl: string;
+  alipayNotifyUrl: string;
+  hasAlipayPrivateKey: boolean;
+  alipayPrivateKeyMasked: string;
+  hasAlipayPublicKey: boolean;
+  alipayPublicKeyMasked: string;
+  alipayKeySource: 'env' | 'stored' | 'none';
+  updatedAt?: string;
+}
+
+export interface SystemSettingsUpdateInput {
+  siteName?: string;
+  defaultAuthTab?: AuthMethod;
+  allowRegistration?: boolean;
+  allowGuestUsernameLogin?: boolean;
+  requireEmailVerification?: boolean;
+  defaultFreeCredits?: number;
+  maxBatchCount?: number;
+  announcementEnabled?: boolean;
+  announcementText?: string;
+  emailProvider?: EmailProviderType;
+  emailFromName?: string;
+  emailFromAddress?: string;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecure?: boolean;
+  smtpUser?: string;
+  smtpPass?: string;
+  clearSmtpPass?: boolean;
+  resendApiKey?: string;
+  clearResendApiKey?: boolean;
+  alipayMode?: AlipayMode;
+  alipayAppId?: string;
+  alipayGatewayUrl?: string;
+  alipayNotifyUrl?: string;
+  alipayPrivateKey?: string;
+  clearAlipayPrivateKey?: boolean;
+  alipayPublicKey?: string;
+  clearAlipayPublicKey?: boolean;
+}
+
+
+
 
 

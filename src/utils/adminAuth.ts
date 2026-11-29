@@ -273,4 +273,46 @@ export class AdminAuthManager {
       this.revokedJtis.add(payload.jti);
     }
   }
+
+  changePassword(
+    currentPassword: string,
+    newPassword: string
+  ): { ok: true; token: string; username: string } | { ok: false; status: number; error: string } {
+    if (this.getEnvPasscode().length > 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: '当前管理员密码由环境变量 ADMIN_PASSCODE 托管，请在运行环境密钥配置中修改后重启服务。',
+      };
+    }
+    if (!this.storedRecord) {
+      return {
+        ok: false,
+        status: 400,
+        error: '尚未初始化本地管理员账号，无法修改密码。',
+      };
+    }
+    const currentOk = verifyAdminPassword(
+      currentPassword,
+      this.storedRecord.salt,
+      this.storedRecord.passwordHash
+    );
+    if (!currentOk) {
+      return { ok: false, status: 401, error: '当前管理员密码不正确。' };
+    }
+    if (newPassword.length < 8 || newPassword.length > 72) {
+      return { ok: false, status: 400, error: '新管理员密码长度需在 8–72 位之间。' };
+    }
+    const { salt, passwordHash } = hashAdminPassword(newPassword);
+    this.saveToDisk({
+      ...this.storedRecord,
+      salt,
+      passwordHash,
+    });
+    return {
+      ok: true,
+      token: this.issueToken(this.storedRecord.username),
+      username: this.storedRecord.username,
+    };
+  }
 }

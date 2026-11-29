@@ -340,7 +340,7 @@ export function ImageModelsAdminPanel({
           </span>
           <div>
             <h2 className="text-sm font-semibold text-[var(--ink)]">
-              服务端生图模型 Key 托管（支持通义千问 Qwen、即梦 Seedream 等）
+              服务端生图模型 Key 托管（支持通义千问 Qwen、Google Gemini、即梦 Seedream 等）
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
               所有生图 API Key 均加密隔离保存在服务端，绝不回传至用户浏览器。每位登录用户默认享有{' '}

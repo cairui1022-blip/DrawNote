@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
   Bookmark,
   Check,
   Copy,
   Download,
+  KeyRound,
   LogOut,
   Pencil,
   Pin,
@@ -15,6 +16,8 @@ import { LAYOUTS, PURPOSES, STYLES } from '../data/catalog';
 import { summarizeDraftConditions } from '../utils/promptEngine';
 import type {
   CreationDraft,
+  CreditPlan,
+  PaymentOrderRecord,
   PromptHistoryRecord,
   StyleItem,
   UserSession,
@@ -25,6 +28,8 @@ export type AccountTab = 'credits' | 'tasks' | 'templates' | 'invites' | 'orders
 
 interface AccountViewProps {
   session: UserSession;
+  userAuthToken?: string | null;
+  onUserTokenRefreshed?: (token: string) => void;
   styles: StyleItem[];
   activeTab: AccountTab;
   history: PromptHistoryRecord[];
@@ -36,6 +41,8 @@ interface AccountViewProps {
   onDeleteTemplate: (id: string) => void;
   onTogglePinTemplate: (id: string) => void;
   onRedeemCode: (code: string) => Promise<{ ok: boolean; message: string }>;
+  onOpenRecharge: (planId?: string) => void;
+  ordersRefreshKey?: number;
   onReturnWorkbench: () => void;
   onLogout: () => void;
 }
@@ -48,6 +55,8 @@ const FORMAT_LABELS: Record<string, string> = {
 
 export function AccountView({
   session,
+  userAuthToken,
+  onUserTokenRefreshed,
   styles,
   activeTab,
   history,
@@ -59,6 +68,8 @@ export function AccountView({
   onDeleteTemplate,
   onTogglePinTemplate,
   onRedeemCode,
+  onOpenRecharge,
+  ordersRefreshKey = 0,
   onReturnWorkbench,
   onLogout,
 }: AccountViewProps) {
@@ -71,6 +82,107 @@ export function AccountView({
     null
   );
   const [inviteCopied, setInviteCopied] = useState(false);
+
+  // Alipay plans & user orders state
+  const [creditPlans, setCreditPlans] = useState<CreditPlan[]>([]);
+  const [paymentOrders, setPaymentOrders] = useState<PaymentOrderRecord[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+
+  // Account password update state (supports both email & phone)
+  const [pwPanelOpen, setPwPanelOpen] = useState(false);
+  const [curPassword, setCurPassword] = useState('');
+  const [nextPassword, setNextPassword] = useState('');
+  const [confirmNextPassword, setConfirmNextPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwFeedback, setPwFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/payments/plans')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.plans)) {
+          setCreditPlans(data.plans as CreditPlan[]);
+        }
+      })
+      .catch(() => {
+        // Ignore plans fetch error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!userAuthToken) {
+      setPaymentOrders([]);
+      return;
+    }
+    let cancelled = false;
+    setOrdersLoading(true);
+    fetch('/api/payments/orders', {
+      headers: { Authorization: `Bearer ${userAuthToken}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.orders)) {
+          setPaymentOrders(data.orders as PaymentOrderRecord[]);
+        }
+      })
+      .catch(() => {
+        // Ignore order history fetch error
+      })
+      .finally(() => {
+        if (!cancelled) setOrdersLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userAuthToken, ordersRefreshKey, activeTab]);
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userAuthToken || pwBusy) return;
+    setPwFeedback(null);
+    if (nextPassword.length < 8 || nextPassword.length > 72) {
+      setPwFeedback({ ok: false, message: '新密码长度需在 8–72 位之间。' });
+      return;
+    }
+    if (nextPassword !== confirmNextPassword) {
+      setPwFeedback({ ok: false, message: '两次输入的新密码不一致。' });
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${userAuthToken}`,
+        },
+        body: JSON.stringify({
+          currentPassword: curPassword,
+          newPassword: nextPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setPwFeedback({ ok: false, message: data.message || '修改密码失败。' });
+        return;
+      }
+      if (typeof data.token === 'string') {
+        onUserTokenRefreshed?.(data.token);
+      }
+      setCurPassword('');
+      setNextPassword('');
+      setConfirmNextPassword('');
+      setPwFeedback({ ok: true, message: data.message || '登录密码已修改成功。' });
+    } catch {
+      setPwFeedback({ ok: false, message: '网络请求异常，请稍后重试。' });
+    } finally {
+      setPwBusy(false);
+    }
+  };
 
   const sortedTemplates = [...templates].sort((a, b) => {
     if (Boolean(a.pinned) !== Boolean(b.pinned)) {
@@ -113,7 +225,8 @@ export function AccountView({
 
   const handleCopyInvite = async () => {
     const inviteSeed =
-      session.username || session.email?.split('@')[0] || session.displayName;
+      session.email?.split('@')[0] ||
+      (session.phone ? `u${session.phone.slice(-4)}` : session.displayName);
     const link = `${window.location.origin}/?invite=${encodeURIComponent(inviteSeed)}`;
     try {
       await navigator.clipboard.writeText(link);
@@ -123,6 +236,11 @@ export function AccountView({
       setInviteCopied(true);
     }
   };
+
+  const identityLabel =
+    session.authType === 'phone'
+      ? `手机号账号 · ${session.phone ? `${session.phone.slice(0, 3)}****${session.phone.slice(-4)}` : session.displayName}`
+      : `邮箱账号 · ${session.email || session.displayName}`;
 
   return (
     <div className="mx-auto max-w-4xl px-5 py-10 md:px-8">
@@ -136,10 +254,23 @@ export function AccountView({
             我的创作账户
           </h1>
           <p className="mt-1 text-sm text-[var(--muted)]">
-            {session.authType === 'username' ? `账号名：${session.displayName}` : session.displayName}
+            {session.displayName}（{identityLabel}）
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {(session.authType === 'email' || session.authType === 'phone') && userAuthToken && (
+            <button
+              type="button"
+              onClick={() => {
+                setPwPanelOpen((prev) => !prev);
+                setPwFeedback(null);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2 text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--ink)]"
+            >
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>修改密码</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onReturnWorkbench}
@@ -159,34 +290,120 @@ export function AccountView({
         </div>
       </div>
 
+      {/* Collapsible Account Change Password Form */}
+      {pwPanelOpen && (session.authType === 'email' || session.authType === 'phone') && userAuthToken && (
+        <form
+          onSubmit={handleChangePassword}
+          className="mt-5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-[var(--ink)]">修改账号登录密码</h2>
+              <p className="mt-0.5 text-xs text-[var(--muted)]">{identityLabel}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPwPanelOpen(false)}
+              className="cursor-pointer text-xs text-[var(--muted)] hover:text-[var(--ink)]"
+            >
+              收起
+            </button>
+          </div>
+          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <input
+              type="password"
+              required
+              value={curPassword}
+              onChange={(e) => setCurPassword(e.target.value)}
+              placeholder="当前密码"
+              aria-label="当前密码"
+              className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              maxLength={72}
+              value={nextPassword}
+              onChange={(e) => setNextPassword(e.target.value)}
+              placeholder="新密码（8–72 位）"
+              aria-label="新密码"
+              className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              maxLength={72}
+              value={confirmNextPassword}
+              onChange={(e) => setConfirmNextPassword(e.target.value)}
+              placeholder="确认新密码"
+              aria-label="确认新密码"
+              className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            {pwFeedback ? (
+              <p
+                role="status"
+                className={`text-xs font-medium ${
+                  pwFeedback.ok ? 'text-[var(--green)]' : 'text-[var(--seal)]'
+                }`}
+              >
+                {pwFeedback.message}
+              </p>
+            ) : (
+              <span className="text-[11px] text-[var(--muted)]">修改成功后旧登录令牌将自动失效</span>
+            )}
+            <button
+              type="submit"
+              disabled={pwBusy}
+              className="cursor-pointer rounded-[4px] bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-[#fbf9f4] hover:bg-[#2e2e2b] disabled:opacity-50"
+            >
+              {pwBusy ? '保存中…' : '保存新密码'}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Credit Summary */}
       <section className="mt-6 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-6">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="text-xs font-medium text-[var(--muted)]">可用生图次数</p>
+            <p className="text-xs font-medium text-[var(--muted)]">可用创作积分（1 积分 = 1 次高清生图）</p>
             <p className="font-tabular mt-1 text-4xl font-bold text-[var(--ink)]">
               {totalCredits}
-              <span className="ml-1.5 text-sm font-normal text-[var(--muted)]">次</span>
+              <span className="ml-1.5 text-sm font-normal text-[var(--muted)]">积分</span>
             </p>
             <p className="mt-2 text-xs text-[var(--muted)]">
-              来源构成：赠送 {session.creditsGift} · 兑换码 {session.creditsRedeem} · 充值{' '}
+              来源构成：赠送 {session.creditsGift} · 兑换码 {session.creditsRedeem} · 支付宝充值{' '}
               {session.creditsPaid}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-soft)]">
             {session.creditsReserved > 0 && (
-              <span>生图占用：{session.creditsReserved} 次</span>
+              <span>生图占用：{session.creditsReserved} 积分</span>
             )}
             {session.creditsRefundFrozen > 0 && (
-              <span>退款冻结：{session.creditsRefundFrozen} 次</span>
+              <span>退款冻结：{session.creditsRefundFrozen} 积分</span>
             )}
+            <button
+              type="button"
+              onClick={() => onOpenRecharge()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] bg-[#1677FF] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0e62db]"
+            >
+              <span className="inline-flex h-4 w-4 items-center justify-center rounded-[2px] bg-white/20 text-[10px] font-bold">
+                支
+              </span>
+              <span>支付宝购买积分</span>
+            </button>
             <button
               type="button"
               onClick={() => onChangeTab('orders')}
               className="cursor-pointer font-medium text-[var(--seal)] hover:underline underline-offset-4"
             >
-              使用兑换码 ↗
+              兑换码与订单 ↗
             </button>
           </div>
         </div>
@@ -200,8 +417,8 @@ export function AccountView({
         {[
           { id: 'tasks' as const, label: `任务记录 (${history.length})`, shortLabel: `记录(${history.length})` },
           { id: 'templates' as const, label: `常用模板 (${templates.length})`, shortLabel: `模板(${templates.length})` },
-          { id: 'credits' as const, label: '额度明细', shortLabel: '额度明细' },
-          { id: 'orders' as const, label: '兑换与邀请', shortLabel: '兑换邀请' },
+          { id: 'credits' as const, label: '积分明细', shortLabel: '积分明细' },
+          { id: 'orders' as const, label: '充值与兑换', shortLabel: '充值兑换' },
         ].map((tab) => {
           const isCurrent =
             activeTab === tab.id || (tab.id === 'orders' && activeTab === 'invites');
@@ -538,10 +755,136 @@ export function AccountView({
 
         {(activeTab === 'orders' || activeTab === 'invites') && (
           <div className="space-y-4">
+            {/* Alipay Online Recharge Packages */}
+            <div className="rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex h-5 w-5 items-center justify-center rounded-[3px] bg-[#1677FF] text-[11px] font-bold text-white">
+                      支
+                    </span>
+                    <h2 className="font-editorial text-base font-bold text-[var(--ink)]">
+                      支付宝购买积分
+                    </h2>
+                  </div>
+                  <p className="mt-1 text-xs text-[var(--muted)]">
+                    1 积分 = 1 次高清生图，积分永久有效；支付完成后自动入账并写入积分流水。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenRecharge()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] bg-[#1677FF] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#0e62db]"
+                >
+                  <span>打开支付宝收银台</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              {creditPlans.length > 0 && (
+                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  {creditPlans.map((plan) => (
+                    <button
+                      key={plan.id}
+                      type="button"
+                      onClick={() => onOpenRecharge(plan.id)}
+                      className={`flex cursor-pointer flex-col justify-between rounded-[4px] border p-3.5 text-left transition-colors ${
+                        plan.recommended
+                          ? 'border-[#1677FF] bg-[#f4f8ff] hover:bg-[#eaf2ff]'
+                          : 'border-[var(--border)] bg-[var(--bg)] hover:border-[var(--ink)]'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-xs font-bold text-[var(--ink)]">{plan.name}</span>
+                          {plan.badge && (
+                            <span className="rounded-[2px] bg-[#1677FF]/12 px-1.5 py-0.5 text-[10px] font-semibold text-[#1677FF]">
+                              {plan.badge}
+                            </span>
+                          )}
+                        </div>
+                        <p className="font-tabular mt-2 text-xl font-bold text-[var(--ink)]">
+                          {plan.credits}
+                          <span className="ml-1 text-xs font-normal text-[var(--muted)]">积分</span>
+                        </p>
+                        {plan.bonusCredits > 0 && (
+                          <p className="mt-0.5 text-[11px] font-medium text-[var(--seal)]">
+                            含赠 {plan.bonusCredits} 积分
+                          </p>
+                        )}
+                      </div>
+                      <div className="mt-3 flex items-baseline justify-between border-t border-[var(--border)]/70 pt-2">
+                        <span className="font-tabular text-sm font-bold text-[#1677FF]">
+                          ¥{plan.priceYuan}
+                        </span>
+                        <span className="font-tabular text-[10px] text-[var(--muted)]">
+                          {plan.unitPriceLabel}
+                        </span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Recent Alipay Orders */}
+              <div className="mt-5 border-t border-[var(--border)] pt-4">
+                <h3 className="text-xs font-semibold text-[var(--ink)]">支付宝充值记录</h3>
+                {!userAuthToken ? (
+                  <p className="mt-2 text-xs text-[var(--muted)]">
+                    重新验证登录后可查看本账号历史支付宝订单明细。
+                  </p>
+                ) : ordersLoading ? (
+                  <p className="mt-2 text-xs text-[var(--muted)]">正在加载充值记录…</p>
+                ) : paymentOrders.length === 0 ? (
+                  <p className="mt-2 text-xs text-[var(--muted)]">
+                    暂无支付宝充值订单，选择上方任意套餐即可即时充值。
+                  </p>
+                ) : (
+                  <div className="mt-2.5 divide-y divide-[var(--border)] rounded-[4px] border border-[var(--border)] bg-[var(--bg)]">
+                    {paymentOrders.slice(0, 12).map((order) => (
+                      <div
+                        key={order.orderNo}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-[var(--ink)]">
+                              {order.planName}（+{order.credits} 积分）
+                            </span>
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                order.status === 'paid'
+                                  ? 'text-[var(--green)]'
+                                  : order.status === 'pending'
+                                  ? 'text-[#9a6310]'
+                                  : 'text-[var(--muted)]'
+                              }`}
+                            >
+                              {order.status === 'paid'
+                                ? '已支付 · 已到账'
+                                : order.status === 'pending'
+                                ? '待付款'
+                                : '已关闭'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
+                            {order.orderNo} · {order.paidAt || order.createdAt}
+                          </p>
+                        </div>
+                        <span className="font-tabular font-semibold text-[#1677FF]">
+                          ¥{order.priceYuan}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
             <div className="rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5 sm:p-6">
               <h2 className="font-editorial text-base font-bold text-[var(--ink)]">兑换码</h2>
               <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
-                输入活动兑换码即可获赠生图次数（可试用演示码{' '}
+                输入活动兑换码即可获赠生图积分（可试用演示码{' '}
                 <span className="font-tabular font-semibold text-[var(--ink)]">HR-2026-DRAW</span>）。
               </p>
 
@@ -565,7 +908,7 @@ export function AccountView({
                   disabled={redeemBusy}
                   className="min-h-[44px] cursor-pointer whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-5 py-2.5 text-xs font-semibold text-[#fbf9f4] hover:bg-[#2e2e2b] disabled:opacity-50 sm:min-h-0"
                 >
-                  {redeemBusy ? '兑换中…' : '兑换次数'}
+                  {redeemBusy ? '兑换中…' : '兑换积分'}
                 </button>
               </form>
 
@@ -583,10 +926,10 @@ export function AccountView({
 
             <div className="rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5 sm:p-6">
               <h2 className="font-editorial text-base font-bold text-[var(--ink)]">
-                邀请好友 · 锁定更多生图额度
+                邀请好友 · 获赠更多创作积分
               </h2>
               <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
-                好友通过你的链接注册验证后即享有 5 次新用户生图额度；待站内生图服务正式开放、好友完成首次生图后，你将自动获赠 5 次生图额度。
+                好友通过你的链接注册后即享有新用户初始积分；完成首次站内生图后，双方均可获得活动积分奖励。
               </p>
 
               <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -608,13 +951,6 @@ export function AccountView({
                   )}
                 </button>
               </div>
-            </div>
-
-            <div className="rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5 sm:p-6">
-              <h2 className="font-editorial text-base font-bold text-[var(--ink)]">在线充值</h2>
-              <p className="mt-1.5 text-sm leading-relaxed text-[var(--muted)]">
-                充值套餐将随站内生图服务同步开放。当前提示词功能完全免费不限次数，生图额度可通过新用户赠送、邀请好友或兑换码获取。
-              </p>
             </div>
           </div>
         )}

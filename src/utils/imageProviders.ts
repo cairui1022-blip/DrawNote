@@ -49,7 +49,8 @@ export const IMAGE_PROVIDER_PRESETS: Record<ImageProviderType, ProviderPresetMet
       'wanx2.1-t2i-turbo',
     ],
     apiKeyPlaceholder: 'sk-xxxxxxxxxxxxxxxxxxxxxxxx',
-    docsHint: '填写阿里云百炼 / DashScope API Key（推荐使用 qwen-image-2.0，兼容 wan2.x / wanx 异步任务接口）。',
+    docsHint:
+      '填写阿里云百炼 / DashScope API Key（内置防乱码提示词清洗与无字叠字模式；如需原生中文绘字更锐利，推荐使用 qwen-image-2.0-pro）。',
   },
   jimeng: {
     provider: 'jimeng',
@@ -68,14 +69,19 @@ export const IMAGE_PROVIDER_PRESETS: Record<ImageProviderType, ProviderPresetMet
   },
   gemini: {
     provider: 'gemini',
-    displayName: 'Google Imagen / Gemini',
-    badge: 'Google AI',
-    defaultLabel: 'Google Imagen 3 生图',
+    displayName: 'Google Gemini 生图',
+    badge: 'Google Gemini API',
+    defaultLabel: 'Gemini 生图',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com',
-    defaultModelName: 'imagen-3.0-generate-002',
-    suggestedModels: ['imagen-3.0-generate-002', 'gemini-2.5-flash-image'],
-    apiKeyPlaceholder: 'AIzaSy...（留空可复用服务端 GEMINI_API_KEY）',
-    docsHint: '可使用独立配置的 Gemini Key，或留空自动继承服务端环境变量 GEMINI_API_KEY。',
+    defaultModelName: 'gemini-3.1-flash-lite-image',
+    suggestedModels: [
+      'gemini-3.1-flash-lite-image',
+      'gemini-nano-banana-2.1',
+      'gemini-3-pro-image',
+    ],
+    apiKeyPlaceholder: 'AIzaSy...（留空可自动复用环境变量 GEMINI_API_KEY）',
+    docsHint:
+      '接入 Google @google/genai 官方生图接口（默认推荐 gemini-3.1-flash-lite-image，高清推荐 gemini-nano-banana-2.1）；需使用支持计费的 Gemini API Key，留空时自动读取环境变量 GEMINI_API_KEY。',
   },
   'openai-compatible': {
     provider: 'openai-compatible',
@@ -104,6 +110,17 @@ export function createDefaultStoredImageModels(): StoredImageModelRecord[] {
       supportedRatios: [...SUPPORTED_IMAGE_RATIOS],
     },
     {
+      id: 'gemini-default',
+      label: IMAGE_PROVIDER_PRESETS.gemini.defaultLabel,
+      provider: 'gemini',
+      modelName: IMAGE_PROVIDER_PRESETS.gemini.defaultModelName,
+      baseUrl: IMAGE_PROVIDER_PRESETS.gemini.defaultBaseUrl,
+      apiKey: '',
+      enabled: false,
+      isDefault: false,
+      supportedRatios: [...SUPPORTED_IMAGE_RATIOS],
+    },
+    {
       id: 'jimeng-default',
       label: IMAGE_PROVIDER_PRESETS.jimeng.defaultLabel,
       provider: 'jimeng',
@@ -115,6 +132,42 @@ export function createDefaultStoredImageModels(): StoredImageModelRecord[] {
       supportedRatios: [...SUPPORTED_IMAGE_RATIOS],
     },
   ];
+}
+
+const GEMINI_STANDARD_RATIOS = new Set(['1:1', '3:4', '4:3', '9:16', '16:9']);
+const GEMINI_EXTENDED_RATIOS = new Set(['1:4', '1:8', '4:1', '8:1']);
+
+export function buildGeminiImageConfig(
+  modelName: string,
+  ratio: string
+): {
+  imageConfig: {
+    aspectRatio: string;
+    imageSize?: '1K' | '2K' | '4K';
+  };
+} {
+  const cleanModel = modelName.trim().toLowerCase();
+  const supportsHighResAndExtended =
+    cleanModel === 'gemini-nano-banana-2.1' || cleanModel === 'gemini-3-pro-image';
+  const normalized = ratio.trim();
+
+  let aspectRatio = '3:4';
+  if (GEMINI_STANDARD_RATIOS.has(normalized)) {
+    aspectRatio = normalized;
+  } else if (supportsHighResAndExtended && GEMINI_EXTENDED_RATIOS.has(normalized)) {
+    aspectRatio = normalized;
+  } else if (normalized === '2:3') {
+    aspectRatio = '3:4';
+  } else if (normalized === '3:2') {
+    aspectRatio = '4:3';
+  }
+
+  return {
+    imageConfig: {
+      aspectRatio,
+      ...(supportsHighResAndExtended ? { imageSize: '1K' as const } : {}),
+    },
+  };
 }
 
 export function maskApiKey(apiKey?: string): string {
@@ -351,9 +404,16 @@ export function buildProviderRequestSpec(params: {
   prompt: string;
   ratio: string;
   negativePrompt?: string;
+  seed?: number;
+  promptExtend?: boolean;
 }): ProviderRequestSpec {
   const cleanBase = params.baseUrl.trim().replace(/\/+$/, '');
   const dims = mapRatioToDimensions(params.ratio, params.provider, params.modelName);
+  const safeSeed =
+    typeof params.seed === 'number' && Number.isInteger(params.seed) && params.seed > 0
+      ? params.seed
+      : undefined;
+  const promptExtend = Boolean(params.promptExtend);
 
   if (params.provider === 'qwen') {
     // Support OpenAI-compatible DashScope endpoint if user explicitly configured /compatible-mode
@@ -369,6 +429,10 @@ export function buildProviderRequestSpec(params: {
           prompt: params.prompt,
           size: dims.asterisk,
           n: 1,
+          prompt_extend: promptExtend,
+          watermark: false,
+          ...(safeSeed ? { seed: safeSeed } : {}),
+          ...(params.negativePrompt ? { negative_prompt: params.negativePrompt } : {}),
         },
         isAsyncTask: false,
       };
@@ -395,8 +459,9 @@ export function buildProviderRequestSpec(params: {
           parameters: {
             size: dims.asterisk,
             n: 1,
-            prompt_extend: false,
+            prompt_extend: promptExtend,
             watermark: false,
+            ...(safeSeed ? { seed: safeSeed } : {}),
             ...(params.negativePrompt ? { negative_prompt: params.negativePrompt } : {}),
           },
         },
@@ -421,6 +486,9 @@ export function buildProviderRequestSpec(params: {
         parameters: {
           size: dims.asterisk,
           n: 1,
+          prompt_extend: promptExtend,
+          watermark: false,
+          ...(safeSeed ? { seed: safeSeed } : {}),
         },
       },
       isAsyncTask: true,
@@ -443,6 +511,7 @@ export function buildProviderRequestSpec(params: {
       size: dims.x,
       n: 1,
       response_format: 'url',
+      ...(safeSeed ? { seed: safeSeed } : {}),
     },
     isAsyncTask: false,
   };
@@ -566,35 +635,42 @@ export function createDefaultQuotaRecord(
 
 export type CreditBucketSource = 'gift' | 'redeem' | 'paid';
 
-export function reserveOneCredit(
+export function reserveCredits(
   quota: ServerUserQuota,
+  count: number,
   modelLabel: string,
   now = new Date().toLocaleString('zh-CN', { hour12: false })
 ):
-  | { ok: true; nextQuota: ServerUserQuota; source: CreditBucketSource }
+  | { ok: true; nextQuota: ServerUserQuota; sources: CreditBucketSource[] }
   | { ok: false; error: string } {
+  const safeCount = Math.max(1, Math.min(4, Math.round(count)));
   const total = computeTotalCredits(quota);
-  if (total < 1) {
+  if (total < safeCount) {
     return {
       ok: false,
-      error: '当前账号的 5 次体验生图额度已用完，可在「我的账户 -> 兑换与邀请」输入兑换码补充次数。',
+      error:
+        total < 1
+          ? '当前账号的体验生图额度已用完，可在「我的账户 -> 兑换与邀请」输入兑换码补充次数。'
+          : `本次需要消耗 ${safeCount} 次生图额度，但当前仅剩 ${total} 次，请减少生成张数或前往账户页兑换补充。`,
     };
   }
 
-  let source: CreditBucketSource = 'gift';
   let creditsGift = quota.creditsGift;
   let creditsRedeem = quota.creditsRedeem;
   let creditsPaid = quota.creditsPaid;
+  const sources: CreditBucketSource[] = [];
 
-  if (creditsGift >= 1) {
-    creditsGift -= 1;
-    source = 'gift';
-  } else if (creditsRedeem >= 1) {
-    creditsRedeem -= 1;
-    source = 'redeem';
-  } else {
-    creditsPaid = Math.max(0, creditsPaid - 1);
-    source = 'paid';
+  for (let i = 0; i < safeCount; i += 1) {
+    if (creditsGift >= 1) {
+      creditsGift -= 1;
+      sources.push('gift');
+    } else if (creditsRedeem >= 1) {
+      creditsRedeem -= 1;
+      sources.push('redeem');
+    } else {
+      creditsPaid = Math.max(0, creditsPaid - 1);
+      sources.push('paid');
+    }
   }
 
   const nextQuota: ServerUserQuota = {
@@ -603,20 +679,71 @@ export function reserveOneCredit(
     creditsRedeem,
     creditsPaid,
     totalCredits: creditsGift + creditsRedeem + creditsPaid,
-    usedCount: quota.usedCount + 1,
+    usedCount: quota.usedCount + safeCount,
     creditLogs: [
       {
         id: `log_img_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-        title: `站内生图 (${modelLabel})`,
+        title:
+          safeCount > 1
+            ? `站内批量生图 ${safeCount} 张 (${modelLabel})`
+            : `站内生图 (${modelLabel})`,
         detail: '调用服务端生图模型',
-        delta: '可用 -1',
+        delta: `可用 -${safeCount}`,
         createdAt: now,
       },
       ...quota.creditLogs,
     ].slice(0, 60),
   };
 
-  return { ok: true, nextQuota, source };
+  return { ok: true, nextQuota, sources };
+}
+
+export function refundCredits(
+  quota: ServerUserQuota,
+  sources: CreditBucketSource[],
+  reason: string,
+  now = new Date().toLocaleString('zh-CN', { hour12: false })
+): ServerUserQuota {
+  if (sources.length === 0) return quota;
+  let creditsGift = quota.creditsGift;
+  let creditsRedeem = quota.creditsRedeem;
+  let creditsPaid = quota.creditsPaid;
+  for (const s of sources) {
+    if (s === 'gift') creditsGift += 1;
+    else if (s === 'redeem') creditsRedeem += 1;
+    else creditsPaid += 1;
+  }
+
+  return {
+    ...quota,
+    creditsGift,
+    creditsRedeem,
+    creditsPaid,
+    totalCredits: creditsGift + creditsRedeem + creditsPaid,
+    usedCount: Math.max(0, quota.usedCount - sources.length),
+    creditLogs: [
+      {
+        id: `log_refund_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        title: '生图失败自动退回',
+        detail: reason.slice(0, 80),
+        delta: `可用 +${sources.length}`,
+        createdAt: now,
+      },
+      ...quota.creditLogs,
+    ].slice(0, 60),
+  };
+}
+
+export function reserveOneCredit(
+  quota: ServerUserQuota,
+  modelLabel: string,
+  now = new Date().toLocaleString('zh-CN', { hour12: false })
+):
+  | { ok: true; nextQuota: ServerUserQuota; source: CreditBucketSource }
+  | { ok: false; error: string } {
+  const res = reserveCredits(quota, 1, modelLabel, now);
+  if (!res.ok) return res;
+  return { ok: true, nextQuota: res.nextQuota, source: res.sources[0] };
 }
 
 export function refundOneCredit(
@@ -625,28 +752,7 @@ export function refundOneCredit(
   reason: string,
   now = new Date().toLocaleString('zh-CN', { hour12: false })
 ): ServerUserQuota {
-  const creditsGift = quota.creditsGift + (source === 'gift' ? 1 : 0);
-  const creditsRedeem = quota.creditsRedeem + (source === 'redeem' ? 1 : 0);
-  const creditsPaid = quota.creditsPaid + (source === 'paid' ? 1 : 0);
-
-  return {
-    ...quota,
-    creditsGift,
-    creditsRedeem,
-    creditsPaid,
-    totalCredits: creditsGift + creditsRedeem + creditsPaid,
-    usedCount: Math.max(0, quota.usedCount - 1),
-    creditLogs: [
-      {
-        id: `log_refund_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-        title: '生图失败自动退回',
-        detail: reason.slice(0, 80),
-        delta: '可用 +1',
-        createdAt: now,
-      },
-      ...quota.creditLogs,
-    ].slice(0, 60),
-  };
+  return refundCredits(quota, [source], reason, now);
 }
 
 export function redeemCodeOnQuota(

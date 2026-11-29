@@ -2,14 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   IMAGE_PROVIDER_PRESETS,
+  buildGeminiImageConfig,
   buildProviderRequestSpec,
   createDefaultQuotaRecord,
+  createDefaultStoredImageModels,
   extractImageCandidateFromPayload,
   isPrivateOrLoopbackIp,
   mapRatioToDimensions,
   maskApiKey,
   redeemCodeOnQuota,
+  refundCredits,
   refundOneCredit,
+  reserveCredits,
   reserveOneCredit,
   toAdminImageModel,
   validateProviderEndpointUrl,
@@ -67,12 +71,16 @@ test('buildProviderRequestSpec builds correct Qwen and Jimeng payloads and extra
     prompt: '温暖手绘咖啡馆插画',
     ratio: '3:4',
     negativePrompt: '水印',
+    seed: 987654321,
+    promptExtend: true,
   });
   assert.equal(
     qwenSpec.endpoint,
     'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
   );
   assert.equal(qwenSpec.isAsyncTask, false);
+  assert.equal((qwenSpec.body.parameters as Record<string, unknown>).seed, 987654321);
+  assert.equal((qwenSpec.body.parameters as Record<string, unknown>).prompt_extend, true);
   assert.equal(mapRatioToDimensions('3:4', 'qwen', 'qwen-image-2.0').asterisk, '1140*1472');
 
   const wanxSpec = buildProviderRequestSpec({
@@ -82,9 +90,11 @@ test('buildProviderRequestSpec builds correct Qwen and Jimeng payloads and extra
     modelName: 'wanx2.1-t2i-turbo',
     prompt: '温暖手绘咖啡馆插画',
     ratio: '4:3',
+    seed: 424242,
   });
   assert.equal(wanxSpec.isAsyncTask, true);
   assert.equal(wanxSpec.headers['X-DashScope-Async'], 'enable');
+  assert.equal((wanxSpec.body.parameters as Record<string, unknown>).seed, 424242);
   assert.equal(mapRatioToDimensions('4:3', 'qwen', 'wanx2.1-t2i-turbo').asterisk, '1024*768');
 
   const jimengSpec = buildProviderRequestSpec({
@@ -94,9 +104,11 @@ test('buildProviderRequestSpec builds correct Qwen and Jimeng payloads and extra
     modelName: 'doubao-seedream-3-0-t2i-250415',
     prompt: '温暖手绘咖啡馆插画',
     ratio: '16:9',
+    seed: 777777,
   });
   assert.equal(jimengSpec.endpoint, 'https://ark.cn-beijing.volces.com/api/v3/images/generations');
   assert.equal(jimengSpec.body.size, '1280x720');
+  assert.equal(jimengSpec.body.seed, 777777);
 
   assert.equal(
     extractImageCandidateFromPayload({
@@ -148,3 +160,50 @@ test('5-credit per-user quota enforces limit, supports refund on failure, and pr
   const redeemDup = redeemCodeOnQuota(quota, 'hr-2026-draw');
   assert.equal(redeemDup.ok, false);
 });
+
+test('reserveCredits and refundCredits handle batch counts (2-4) and partial refunds accurately', () => {
+  let quota = createDefaultQuotaRecord('username:bob', '2026/11/25 10:00:00');
+  assert.equal(quota.totalCredits, 5);
+
+  const res3 = reserveCredits(quota, 3, '通义千问 Qwen');
+  assert.equal(res3.ok, true);
+  if (res3.ok) {
+    assert.equal(res3.sources.length, 3);
+    assert.equal(res3.nextQuota.totalCredits, 2);
+    assert.equal(res3.nextQuota.usedCount, 3);
+    quota = res3.nextQuota;
+
+    // Requesting 3 more when only 2 remain fails cleanly
+    const tooMany = reserveCredits(quota, 3, '通义千问 Qwen');
+    assert.equal(tooMany.ok, false);
+
+    // Partial refund of 2 failed frames restores totalCredits to 4
+    quota = refundCredits(quota, res3.sources.slice(1), '部分失败自动退回');
+    assert.equal(quota.totalCredits, 4);
+    assert.equal(quota.usedCount, 1);
+  }
+});
+
+test('Gemini image provider uses official @google/genai models and maps aspect ratios safely', () => {
+  assert.equal(IMAGE_PROVIDER_PRESETS.gemini.defaultModelName, 'gemini-3.1-flash-lite-image');
+  assert.ok(IMAGE_PROVIDER_PRESETS.gemini.suggestedModels.includes('gemini-nano-banana-2.1'));
+
+  const defaults = createDefaultStoredImageModels();
+  const geminiDefault = defaults.find((m) => m.provider === 'gemini');
+  assert.ok(geminiDefault);
+  assert.equal(geminiDefault?.enabled, false);
+  assert.equal(geminiDefault?.isDefault, false);
+
+  const flashCfg = buildGeminiImageConfig('gemini-3.1-flash-lite-image', '3:4');
+  assert.deepEqual(flashCfg, { imageConfig: { aspectRatio: '3:4' } });
+
+  const fallbackCfg = buildGeminiImageConfig('gemini-3.1-flash-lite-image', '2:3');
+  assert.deepEqual(fallbackCfg, { imageConfig: { aspectRatio: '3:4' } });
+
+  const landscapeFallbackCfg = buildGeminiImageConfig('gemini-3.1-flash-lite-image', '3:2');
+  assert.deepEqual(landscapeFallbackCfg, { imageConfig: { aspectRatio: '4:3' } });
+
+  const highResCfg = buildGeminiImageConfig('gemini-nano-banana-2.1', '1:4');
+  assert.deepEqual(highResCfg, { imageConfig: { aspectRatio: '1:4', imageSize: '1K' } });
+});
+

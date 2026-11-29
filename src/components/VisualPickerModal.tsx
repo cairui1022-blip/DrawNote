@@ -10,6 +10,7 @@ import {
   UNIFIED_STYLE_TAGS,
 } from '../data/catalog';
 import { getVerifiedPalette } from '../utils/paletteExtractor';
+import { locateSelectedPickerPosition } from '../utils/pickerLocator';
 import { filterStyles, getLayoutsForKind } from '../utils/promptEngine';
 import { ColorCardPreview, LayoutSchematic, StyleArtwork } from './CatalogArtwork';
 import type {
@@ -63,28 +64,68 @@ export function VisualPickerModal({
   const [page, setPage] = useState(0);
   const [detailIndex, setDetailIndex] = useState<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const gridContainerRef = useRef<HTMLDivElement>(null);
+  const prevSlotRef = useRef<PickerSlot | null>(null);
 
   const activeStyles = styles.length > 0 ? styles : STYLES;
   const currentPurpose = PURPOSES.find((p) => p.id === kind) ?? PURPOSES[0];
   const activeTag =
     UNIFIED_STYLE_TAGS.find((t) => t.id === styleTagId) ?? UNIFIED_STYLE_TAGS[0];
 
+  const locateCurrentSelection = () => {
+    if (!slot) return null;
+    return locateSelectedPickerPosition({
+      slot,
+      selectedId,
+      kind,
+      styles: activeStyles,
+      layouts: LAYOUTS,
+      colors: COLOR_PALETTES,
+      pageSize: PAGE_SIZE,
+    });
+  };
+
   useEffect(() => {
-    if (!slot) return;
+    if (!slot) {
+      prevSlotRef.current = null;
+      return;
+    }
+    const isOpeningOrSwitchingSlot = prevSlotRef.current !== slot;
+    prevSlotRef.current = slot;
+
+    if (!isOpeningOrSwitchingSlot) return;
+
+    const located = locateSelectedPickerPosition({
+      slot,
+      selectedId,
+      kind,
+      styles: activeStyles,
+      layouts: LAYOUTS,
+      colors: COLOR_PALETTES,
+      pageSize: PAGE_SIZE,
+    });
+
     setQuery('');
-    setStyleTab('recommended');
+    setStyleTab(located.styleTab);
     setStyleTagId('all');
     setColorGroup('all');
     setColorEditMode('primary');
     setDraftPrimaryColorId(slot === 'color' ? selectedId : '');
     setDraftAccentColorIds(slot === 'color' ? [...selectedAccentIds] : []);
-    setPage(0);
+    setPage(located.page);
     setDetailIndex(null);
+
     const frame = window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
+      const selectedEl = gridContainerRef.current?.querySelector<HTMLElement>(
+        '[data-picker-selected="true"]'
+      );
+      if (selectedEl) {
+        selectedEl.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      }
+      searchInputRef.current?.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [slot, selectedId, selectedAccentIds]);
+  }, [slot, kind, selectedId, selectedAccentIds, activeStyles]);
 
   const sceneMatchedCount = useMemo(
     () => activeStyles.filter((s) => s.recommendedKinds.includes(kind)).length,
@@ -239,10 +280,10 @@ export function VisualPickerModal({
               </h2>
               <p className="mt-0.5 text-xs text-[var(--muted)]">
                 {slot === 'style'
-                  ? `已按「${currentPurpose.label}」智能筛选推荐画风，可随时切换全库、收藏或最近使用`
+                  ? `适配「${currentPurpose.label}」，可切换全库与收藏`
                   : slot === 'layout'
-                  ? `当前场景提供 ${getLayoutsForKind(kind, LAYOUTS).length} 套真实位图版式预览`
-                  : '同一界面内完成主色与最多 2 种点缀色搭配，实时查看 70 / 20 / 10 色彩和谐比例'}
+                  ? `${getLayoutsForKind(kind, LAYOUTS).length} 套专属版式`
+                  : '主色 + 最多 2 个点缀色（70 / 20 / 10 比例）'}
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-2">
@@ -410,10 +451,10 @@ export function VisualPickerModal({
                 aria-label="搜索视觉选项"
                 placeholder={
                   slot === 'style'
-                    ? '搜索编号（FA-001 / GS-risograph）、画风名、笔触或流派…'
+                    ? '搜索编号、画风名或关键词…'
                     : slot === 'color'
-                    ? '搜索编号（C-01）、色名、英文或 HEX 色值…'
-                    : '搜索版式编号（SC-001 / IG-002 / SB-001）或构图关键词…'
+                    ? '搜索色名、编号或 HEX…'
+                    : '搜索版式编号或关键词…'
                 }
                 className="w-full rounded-[4px] border border-[var(--border)] bg-[var(--bg)] py-2 pl-9 pr-4 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
               />
@@ -557,7 +598,10 @@ export function VisualPickerModal({
         </div>
 
         {/* Scrollable Grid Region */}
-        <div className="subtle-scroll min-h-0 flex-1 overflow-y-auto bg-[var(--bg)] px-5 py-4 sm:px-6">
+        <div
+          ref={gridContainerRef}
+          className="subtle-scroll min-h-0 flex-1 overflow-y-auto bg-[var(--bg)] px-5 py-4 sm:px-6"
+        >
           {visibleItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 text-center">
               <p className="text-sm font-medium text-[var(--ink)]">没有找到匹配的视觉选项</p>
@@ -600,6 +644,7 @@ export function VisualPickerModal({
                 return (
                   <div
                     key={item.id}
+                    data-picker-selected={isSelectedPrimary ? 'true' : undefined}
                     className={`group relative flex flex-col overflow-hidden rounded-[4px] border bg-[var(--paper)] transition-colors ${
                       isHighlighted
                         ? 'border-[var(--seal)] ring-1 ring-[var(--seal)]'
@@ -624,6 +669,8 @@ export function VisualPickerModal({
                         <LayoutSchematic
                           layout={item as LayoutItem}
                           fit="contain"
+                          size="thumb"
+                          priority={idx < 4}
                           className="h-44 w-full p-1.5"
                         />
                       )}
@@ -632,6 +679,8 @@ export function VisualPickerModal({
                           <StyleArtwork
                             style={item as StyleItem}
                             fit="cover"
+                            size="thumb"
+                            priority={idx < 4}
                             className="aspect-[4/3] w-full rounded-[2px]"
                           />
                         </div>
@@ -764,19 +813,46 @@ export function VisualPickerModal({
             </button>
           </div>
 
-          {slot === 'color' && (
-            <button
-              type="button"
-              onClick={() => {
-                onApplyColorHarmony(draftPrimaryColorId, draftAccentColorIds);
-                onClose();
-              }}
-              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-5 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[var(--seal)]"
-            >
-              <Check className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>确认配色搭配</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {selectedId && (
+              <button
+                type="button"
+                onClick={() => {
+                  const located = locateCurrentSelection();
+                  if (!located || !located.found) return;
+                  setQuery('');
+                  setStyleTagId('all');
+                  setColorGroup('all');
+                  if (slot === 'style') {
+                    setStyleTab(located.styleTab);
+                  }
+                  setPage(located.page);
+                  window.requestAnimationFrame(() => {
+                    const selectedEl = gridContainerRef.current?.querySelector<HTMLElement>(
+                      '[data-picker-selected="true"]'
+                    );
+                    selectedEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                  });
+                }}
+                className="cursor-pointer whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs font-medium text-[var(--ink-soft)] transition-colors hover:border-[var(--seal)] hover:text-[var(--seal)]"
+              >
+                定位到已选 ({selectedId})
+              </button>
+            )}
+            {slot === 'color' && (
+              <button
+                type="button"
+                onClick={() => {
+                  onApplyColorHarmony(draftPrimaryColorId, draftAccentColorIds);
+                  onClose();
+                }}
+                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-5 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[var(--seal)]"
+              >
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>确认配色搭配</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -831,6 +907,8 @@ export function VisualPickerModal({
                   <LayoutSchematic
                     layout={detailItem as LayoutItem}
                     fit="contain"
+                    size="full"
+                    priority
                     className="h-[320px] w-full bg-transparent sm:h-[400px] md:h-[min(64dvh,560px)]"
                   />
                 )}
@@ -838,6 +916,8 @@ export function VisualPickerModal({
                   <StyleArtwork
                     style={detailItem as StyleItem}
                     fit="contain"
+                    size="full"
+                    priority
                     className="h-[320px] w-full bg-transparent sm:h-[400px] md:h-[min(64dvh,560px)]"
                   />
                 )}

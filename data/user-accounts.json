@@ -1,0 +1,41 @@
+{
+  "phone:13900001111": {
+    "accountKey": "phone:13900001111",
+    "phone": "13900001111",
+    "displayName": "验收测试号",
+    "authType": "phone",
+    "salt": "cabbedc9e1a8e71b8a6a890d34535dba",
+    "passwordHash": "24406f387c09905a458f7c45e065f5c46ea3f66efafa77f3056a136d0440180cde1915adb63a49be86c1b61588c0bd901dc5f1cd3ed5b51c445d437d921a61d1",
+    "emailVerified": false,
+    "disabled": false,
+    "tokenVersion": 1,
+    "createdAt": "2026-11-28 09:11:05",
+    "lastLoginAt": "2026-11-28 09:11:05"
+  },
+  "phone:13999990001": {
+    "accountKey": "phone:13999990001",
+    "phone": "13999990001",
+    "displayName": "channel_probe",
+    "authType": "phone",
+    "salt": "e4935513abad058eb0aed9117852b5af",
+    "passwordHash": "da9ea9a3459f43d1182a2518dde59c80d1d955547ba6167123929012d5b62eb522674122594ea862f8c17f3d3c12990ac0aad577ce2dc23ca20a1b221ec990b1",
+    "emailVerified": false,
+    "disabled": false,
+    "tokenVersion": 1,
+    "createdAt": "2026-11-28 11:33:21",
+    "lastLoginAt": "2026-11-28 11:33:21"
+  },
+  "phone:13999990002": {
+    "accountKey": "phone:13999990002",
+    "phone": "13999990002",
+    "displayName": "probe2",
+    "authType": "phone",
+    "salt": "d04b2b6e94d11bdf4ab3baeaa1bde8a9",
+    "passwordHash": "e42b22b26443b40f6850079c8851583c0a948903de8c7aaeaf9252248d7743abb5f589ee82bb31ecb4e568d3116e2db0d3fa78da734c84d957558519dfdac8bd",
+    "emailVerified": false,
+    "disabled": false,
+    "tokenVersion": 1,
+    "createdAt": "2026-11-28 11:33:44",
+    "lastLoginAt": "2026-11-28 11:33:44"
+  }
+}

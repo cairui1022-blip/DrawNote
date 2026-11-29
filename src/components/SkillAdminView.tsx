@@ -25,9 +25,12 @@ import {
 import { formatStyleSkillMarkdown } from '../utils/promptEngine';
 import { StyleArtwork } from './CatalogArtwork';
 import { ImageModelsAdminPanel } from './ImageModelsAdminPanel';
+import { SystemSettingsAdminPanel } from './SystemSettingsAdminPanel';
+import { UsersAndCodesAdminPanel } from './UsersAndCodesAdminPanel';
 import type {
   ConcreteStyleCategory,
   ImageModelPublicConfig,
+  PublicSystemSettings,
   PurposeKind,
   StyleItem,
   StyleSourceRepo,
@@ -38,6 +41,7 @@ interface SkillAdminViewProps {
   skills: StyleItem[];
   onSkillsUpdated: (nextSkills: StyleItem[]) => void;
   onAvailableImageModelsChanged?: (models: ImageModelPublicConfig[]) => void;
+  onPublicSettingsChanged?: (next: PublicSystemSettings) => void;
   onTryInWorkbench: (styleId: string) => void;
   onAdminUnauthorized?: () => void;
 }
@@ -83,10 +87,13 @@ export function SkillAdminView({
   skills,
   onSkillsUpdated,
   onAvailableImageModelsChanged,
+  onPublicSettingsChanged,
   onTryInWorkbench,
   onAdminUnauthorized,
 }: SkillAdminViewProps) {
-  const [adminSection, setAdminSection] = useState<'skills' | 'image-models'>('skills');
+  const [adminSection, setAdminSection] = useState<
+    'system-settings' | 'users-codes' | 'image-models' | 'skills'
+  >('system-settings');
   const authHeaders = (json = false): Record<string, string> => ({
     ...(json ? { 'Content-Type': 'application/json' } : {}),
     Authorization: `Bearer ${adminToken}`,
@@ -431,18 +438,35 @@ export function SkillAdminView({
 
   return (
     <div className="mx-auto max-w-[1360px] px-4 py-6 md:px-8">
-      {/* Top Header & Primary Actions */}
+      {/* Top Header & Primary Actions (Contextual per active module) */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--border)] pb-5">
         <div>
           <p className="text-xs font-medium tracking-widest text-[var(--muted)]">
-            插画风格 SKILL 管理后台
+            {adminSection === 'system-settings'
+              ? 'SYSTEM & AUTH OPERATIONS'
+              : adminSection === 'users-codes'
+              ? 'USER & REDEEM OPERATIONS'
+              : adminSection === 'image-models'
+              ? 'IMAGE MODEL GATEWAY'
+              : '插画风格 SKILL 管理后台'}
           </p>
           <h1 className="mt-1 font-editorial text-2xl font-semibold text-[var(--ink)] sm:text-3xl">
-            风格 Skill 配置中心
+            {adminSection === 'system-settings'
+              ? '系统与认证配置中心'
+              : adminSection === 'users-codes'
+              ? '用户账户与兑换码管理'
+              : adminSection === 'image-models'
+              ? '生图模型与 Key 配置'
+              : '风格 Skill 配置中心'}
           </h1>
           <p className="mt-1.5 text-xs text-[var(--muted)]">
-            统一管理来自 <span className="font-medium text-[var(--ink-soft)]">yang0/handraw-style</span> 与{' '}
-            <span className="font-medium text-[var(--ink-soft)]">b-open-io/gemskills</span> 的全部插画风格指令、负向约束与启停状态，修改后即时同步至工作台。
+            {adminSection === 'system-settings'
+              ? '统一管理邮箱注册登录开关、初始免费额度、SMTP / Resend 验证码发信服务、前台公告条与脱敏配置备份。'
+              : adminSection === 'users-codes'
+              ? '查看全部登录与注册用户的使用统计，支持额度调整、账号启停、邮箱密码重置与批量生成/导出兑换码。'
+              : adminSection === 'image-models'
+              ? '配置站内生图模型接口（通义千问 Qwen、火山即梦、Gemini 等）、测试连通性并切换默认生图模型。'
+              : '统一管理全部插画风格指令、负向约束与启停状态，修改后即时同步至前台创作工作台。'}
           </p>
         </div>
 
@@ -483,33 +507,59 @@ export function SkillAdminView({
       <div
         role="tablist"
         aria-label="后台管理模块"
-        className="mt-4 flex items-center gap-2 border-b border-[var(--border)]"
+        className="mt-4 flex flex-wrap items-center gap-2 border-b border-[var(--border)]"
       >
         <button
           type="button"
           role="tab"
-          aria-selected={adminSection === 'skills'}
-          onClick={() => setAdminSection('skills')}
-          className={`-mb-px cursor-pointer border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
-            adminSection === 'skills'
+          aria-selected={adminSection === 'system-settings'}
+          onClick={() => setAdminSection('system-settings')}
+          className={`-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
+            adminSection === 'system-settings'
               ? 'border-[var(--green)] text-[var(--green)]'
               : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
           }`}
         >
-          风格 Skill 配置 ({counts.total})
+          系统与认证配置
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={adminSection === 'users-codes'}
+          onClick={() => setAdminSection('users-codes')}
+          className={`-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
+            adminSection === 'users-codes'
+              ? 'border-[var(--green)] text-[var(--green)]'
+              : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+          }`}
+        >
+          用户与兑换码
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={adminSection === 'image-models'}
           onClick={() => setAdminSection('image-models')}
-          className={`-mb-px cursor-pointer border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
+          className={`-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
             adminSection === 'image-models'
               ? 'border-[var(--green)] text-[var(--green)]'
               : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
           }`}
         >
-          生图模型与 Key（Qwen / 即梦）
+          生图模型与 Key（Qwen / Gemini / 即梦）
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={adminSection === 'skills'}
+          onClick={() => setAdminSection('skills')}
+          className={`-mb-px cursor-pointer whitespace-nowrap border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
+            adminSection === 'skills'
+              ? 'border-[var(--green)] text-[var(--green)]'
+              : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+          }`}
+        >
+          风格 Skill 配置 ({counts.total})
         </button>
       </div>
 
@@ -535,10 +585,21 @@ export function SkillAdminView({
         </div>
       )}
 
-      {adminSection === 'image-models' ? (
+      {adminSection === 'system-settings' ? (
+        <SystemSettingsAdminPanel
+          adminToken={adminToken}
+          onPublicSettingsChanged={onPublicSettingsChanged}
+          onAdminUnauthorized={onAdminUnauthorized}
+        />
+      ) : adminSection === 'image-models' ? (
         <ImageModelsAdminPanel
           adminToken={adminToken}
           onAvailableModelsChanged={(next) => onAvailableImageModelsChanged?.(next)}
+          onAdminUnauthorized={onAdminUnauthorized}
+        />
+      ) : adminSection === 'users-codes' ? (
+        <UsersAndCodesAdminPanel
+          adminToken={adminToken}
           onAdminUnauthorized={onAdminUnauthorized}
         />
       ) : (

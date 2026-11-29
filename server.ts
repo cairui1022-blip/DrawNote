@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import dns from 'dns/promises';
 import express from 'express';
 import fs from 'fs';
+import nodemailer from 'nodemailer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -11,15 +12,43 @@ import {
   PURPOSES,
   STYLES,
   VALID_CONCRETE_CATEGORIES,
-} from './src/data/catalog';
+} from './src/data/catalog.ts';
 import {
   buildStructuredPrompt,
   cleanPromptText,
+  extractUniqueSkillDelta,
   isValidRasterImageUrl,
   parseImportedSkillPayload,
-} from './src/utils/promptEngine';
-import { AdminAuthManager } from './src/utils/adminAuth';
+} from './src/utils/promptEngine.ts';
+import { AdminAuthManager } from './src/utils/adminAuth.ts';
 import {
+  UserAuthManager,
+  validateEmailAddress,
+  validatePhoneNumber,
+  type StoredUserAccount,
+  type VerificationPurpose,
+} from './src/utils/userAuth.ts';
+import {
+  createDefaultSystemSettings,
+  isEmailDeliveryConfigured,
+  mergeSystemSettings,
+  normalizeStoredSystemSettings,
+  resolveEffectiveAlipayConfig,
+  toAdminSystemSettings,
+  toPublicSystemSettings,
+  validateSmtpHostSafe,
+  type StoredSystemSettings,
+} from './src/utils/systemSettings.ts';
+import {
+  applyPaidOrderToQuota,
+  buildAlipayCheckoutUrl,
+  buildAlipayTradeQueryUrl,
+  CREDIT_PLANS,
+  createPaymentOrderRecord,
+  verifyAlipaySignatureRsa2,
+} from './src/utils/alipayPayment.ts';
+import {
+  buildGeminiImageConfig,
   buildProviderRequestSpec,
   createDefaultQuotaRecord,
   createDefaultStoredImageModels,
@@ -27,7 +56,9 @@ import {
   IMAGE_PROVIDER_PRESETS,
   isPrivateOrLoopbackIp,
   redeemCodeOnQuota,
+  refundCredits,
   refundOneCredit,
+  reserveCredits,
   reserveOneCredit,
   resolveModelKeyStatus,
   sanitizeModelId,
@@ -37,17 +68,48 @@ import {
   validateProviderEndpointUrl,
   type CreditBucketSource,
   type StoredImageModelRecord,
-} from './src/utils/imageProviders';
+} from './src/utils/imageProviders.ts';
+import {
+  buildImageGenerationSpec,
+  buildMultiPromptSeries,
+  normalizeImageTextMode,
+  resolveGenerationCount,
+} from './src/utils/imagePromptCompiler.ts';
+import {
+  buildVisualDirectorMessages,
+  deriveDashScopeChatEndpoint,
+  generateBatchSeed,
+  parseVisualDirectorResponse,
+  type VisualDirectorPlan,
+} from './src/utils/visualDirector.ts';
+import { ImageJobStore, type ImageJobStage } from './src/utils/imageJobStore.ts';
+import {
+  adjustUserCreditsByAdmin,
+  buildAdminUsersOverview,
+  formatServerTimestamp,
+  generateRedeemCodeBatch,
+  normalizeExpiryDate,
+  normalizeUserQuotaRecord,
+  parseAccountKeyMeta,
+  redeemStoredCodeOnQuota,
+} from './src/utils/adminUsersAndCodes.ts';
 import type {
   ConcreteStyleCategory,
+  CreateRedeemCodesInput,
   CreationDraft,
+  GeneratedImageItem,
+  GenerationCountOption,
   ImageModelUpsertInput,
   ImageProviderType,
+  ImageTextMode,
+  PaymentOrderRecord,
   PromptFormat,
   PurposeKind,
+  RedeemCodeRecord,
   ServerUserQuota,
   StyleItem,
   StyleSourceRepo,
+  SystemSettingsUpdateInput,
 } from './src/types';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -85,6 +147,10 @@ const OVERRIDES_PATH = path.join(DATA_DIR, 'skills-overrides.json');
 const ADMIN_AUTH_PATH = path.join(DATA_DIR, 'admin-auth.json');
 const IMAGE_MODELS_PATH = path.join(DATA_DIR, 'image-models.json');
 const USER_QUOTAS_PATH = path.join(DATA_DIR, 'user-quotas.json');
+const USER_ACCOUNTS_PATH = path.join(DATA_DIR, 'user-accounts.json');
+const SYSTEM_SETTINGS_PATH = path.join(DATA_DIR, 'system-settings.json');
+const REDEEM_CODES_PATH = path.join(DATA_DIR, 'redeem-codes.json');
+const PAYMENT_ORDERS_PATH = path.join(DATA_DIR, 'payment-orders.json');
 const GENERATED_IMAGES_DIR = path.join(DATA_DIR, 'generated-images');
 const BUILTIN_IDS = new Set(STYLES.map((s) => s.id));
 const VALID_STYLE_CATEGORIES = new Set<ConcreteStyleCategory>(VALID_CONCRETE_CATEGORIES);
@@ -225,25 +291,275 @@ function saveUserQuotas(next: Record<string, ServerUserQuota>): void {
   fs.writeFileSync(USER_QUOTAS_PATH, JSON.stringify(next, null, 2), 'utf-8');
 }
 
+function loadRedeemCodes(): RedeemCodeRecord[] {
+  ensureDataDir();
+  if (!fs.existsSync(REDEEM_CODES_PATH)) {
+    fs.writeFileSync(REDEEM_CODES_PATH, JSON.stringify([], null, 2), 'utf-8');
+    return [];
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(REDEEM_CODES_PATH, 'utf-8'));
+    return Array.isArray(raw) ? (raw as RedeemCodeRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+let redeemCodesStore: RedeemCodeRecord[] = loadRedeemCodes();
+
+function saveRedeemCodes(next: RedeemCodeRecord[]): void {
+  redeemCodesStore = next;
+  ensureDataDir();
+  fs.writeFileSync(REDEEM_CODES_PATH, JSON.stringify(next, null, 2), 'utf-8');
+}
+
+function loadSystemSettings(): StoredSystemSettings {
+  ensureDataDir();
+  if (!fs.existsSync(SYSTEM_SETTINGS_PATH)) {
+    const defaults = createDefaultSystemSettings();
+    fs.writeFileSync(SYSTEM_SETTINGS_PATH, JSON.stringify(defaults, null, 2), 'utf-8');
+    return defaults;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(SYSTEM_SETTINGS_PATH, 'utf-8')) as Partial<StoredSystemSettings>;
+    return normalizeStoredSystemSettings(raw);
+  } catch {
+    return createDefaultSystemSettings();
+  }
+}
+
+let systemSettingsStore: StoredSystemSettings = loadSystemSettings();
+
+function saveSystemSettings(next: StoredSystemSettings): void {
+  systemSettingsStore = next;
+  ensureDataDir();
+  fs.writeFileSync(SYSTEM_SETTINGS_PATH, JSON.stringify(next, null, 2), 'utf-8');
+}
+
+function loadPaymentOrders(): PaymentOrderRecord[] {
+  ensureDataDir();
+  if (!fs.existsSync(PAYMENT_ORDERS_PATH)) {
+    fs.writeFileSync(PAYMENT_ORDERS_PATH, JSON.stringify([], null, 2), 'utf-8');
+    return [];
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(PAYMENT_ORDERS_PATH, 'utf-8'));
+    return Array.isArray(raw) ? (raw as PaymentOrderRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+let paymentOrdersStore: PaymentOrderRecord[] = loadPaymentOrders();
+
+function savePaymentOrders(next: PaymentOrderRecord[]): void {
+  paymentOrdersStore = next;
+  ensureDataDir();
+  fs.writeFileSync(PAYMENT_ORDERS_PATH, JSON.stringify(next, null, 2), 'utf-8');
+}
+
+async function sendTransactionalEmail(
+  settings: StoredSystemSettings,
+  params: { to: string; subject: string; text: string; html: string }
+): Promise<{ ok: true; provider: string } | { ok: false; message: string }> {
+  if (!isEmailDeliveryConfigured(settings)) {
+    return {
+      ok: false,
+      message: '尚未配置有效的邮件发信服务，请先在后台「系统与认证配置」中填写 SMTP 或 Resend 参数。',
+    };
+  }
+
+  const fromName = (settings.emailFromName || settings.siteName || '画语 DrawNote').replace(/[\r\n"]/g, '').trim();
+  const fromAddr = (settings.emailFromAddress || settings.smtpUser || '').trim();
+  const formattedFrom = fromName ? `"${fromName}" <${fromAddr}>` : fromAddr;
+
+  if (settings.emailProvider === 'resend') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${settings.resendApiKey}`,
+        },
+        body: JSON.stringify({
+          from: formattedFrom,
+          to: [params.to],
+          subject: params.subject,
+          text: params.text,
+          html: params.html,
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        return {
+          ok: false,
+          message: `Resend 发信失败（HTTP ${resp.status}）${errBody ? `：${errBody.slice(0, 160)}` : ''}`,
+        };
+      }
+      return { ok: true, provider: 'resend' };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? `Resend 请求异常：${err.message}` : 'Resend 请求超时或失败。',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // SMTP delivery with strict SSRF host + DNS guard
+  const hostCheck = validateSmtpHostSafe(settings.smtpHost);
+  if (!hostCheck.ok) {
+    return { ok: false, message: hostCheck.error || 'SMTP 主机未通过安全校验。' };
+  }
+  try {
+    const records = await dns.lookup(hostCheck.normalized, { all: true });
+    if (!records.length || records.some((r) => isPrivateOrLoopbackIp(r.address))) {
+      return { ok: false, message: 'SMTP 域名解析到受限内网或回环地址，已拦截发信请求。' };
+    }
+  } catch {
+    return { ok: false, message: `无法解析 SMTP 服务器域名（${hostCheck.normalized}）。` };
+  }
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host: hostCheck.normalized,
+      port: settings.smtpPort,
+      secure: settings.smtpSecure,
+      auth: {
+        user: settings.smtpUser,
+        pass: settings.smtpPass,
+      },
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 12_000,
+    });
+    await transporter.sendMail({
+      from: formattedFrom,
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+      html: params.html,
+    });
+    return { ok: true, provider: 'smtp' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? `SMTP 发信失败：${err.message}` : 'SMTP 发信连接失败。',
+    };
+  }
+}
+
 function sanitizeAccountKey(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().toLowerCase();
   if (trimmed.length < 4 || trimmed.length > 120) return null;
-  if (!/^(email|username):[^\s/\\]+$/.test(trimmed)) return null;
+  if (!/^(email|phone):[^\s/\\]+$/.test(trimmed)) return null;
   return trimmed;
 }
 
-function getOrCreateUserQuota(accountKey: string): ServerUserQuota {
+function sanitizeAdminAccountKey(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length < 4 || trimmed.length > 120) return null;
+  if (!/^(email|phone|username):[^\s/\\]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function getOrCreateUserQuota(
+  accountKey: string,
+  meta?: { displayName?: string; touchLogin?: boolean }
+): ServerUserQuota {
+  const nowStr = formatServerTimestamp();
+  const parsed = parseAccountKeyMeta(accountKey);
+  const cleanDisplayName =
+    typeof meta?.displayName === 'string' && meta.displayName.trim()
+      ? meta.displayName.trim().slice(0, 64)
+      : undefined;
+
   const existing = userQuotasStore[accountKey];
   if (existing) {
-    return existing;
+    let changed = false;
+    const next: ServerUserQuota = { ...existing };
+    if (!next.authType) {
+      next.authType = parsed.authType;
+      changed = true;
+    }
+    if (cleanDisplayName && next.displayName !== cleanDisplayName) {
+      next.displayName = cleanDisplayName;
+      changed = true;
+    } else if (!next.displayName) {
+      next.displayName = parsed.displayName;
+      changed = true;
+    }
+    if (!next.createdAt) {
+      const oldestLog = next.creditLogs?.[next.creditLogs.length - 1]?.createdAt;
+      next.createdAt = oldestLog || nowStr;
+      changed = true;
+    }
+    if (meta?.touchLogin) {
+      next.lastActiveAt = nowStr;
+      next.loginCount = Math.max(1, Number(next.loginCount) || 1) + 1;
+      changed = true;
+    } else if (!next.lastActiveAt) {
+      next.lastActiveAt = nowStr;
+      changed = true;
+    }
+    if (changed) {
+      saveUserQuotas({
+        ...userQuotasStore,
+        [accountKey]: next,
+      });
+    }
+    return next;
   }
-  const created = createDefaultQuotaRecord(accountKey);
+
+  const base = createDefaultQuotaRecord(accountKey);
+  const initialGift = systemSettingsStore.defaultFreeCredits;
+  const created: ServerUserQuota = {
+    ...base,
+    creditsGift: initialGift,
+    creditLogs:
+      initialGift > 0
+        ? [
+            {
+              id: `log_welcome_${Date.now()}`,
+              title: '新用户赠送',
+              detail: `首次建档赠送 ${initialGift} 次免费生图额度`,
+              delta: `+${initialGift}`,
+              createdAt: nowStr,
+            },
+          ]
+        : [],
+    displayName: cleanDisplayName || parsed.displayName,
+    authType: parsed.authType,
+    promptCount: 0,
+    imageSuccessCount: 0,
+    loginCount: 1,
+    createdAt: nowStr,
+    lastActiveAt: nowStr,
+  };
   saveUserQuotas({
     ...userQuotasStore,
     [accountKey]: created,
   });
   return created;
+}
+
+function recordUserPromptUsage(accountKey: string): void {
+  const current = getOrCreateUserQuota(accountKey);
+  const updated: ServerUserQuota = {
+    ...current,
+    promptCount: Math.max(0, Number(current.promptCount) || 0) + 1,
+    lastActiveAt: formatServerTimestamp(),
+  };
+  saveUserQuotas({
+    ...userQuotasStore,
+    [accountKey]: updated,
+  });
 }
 
 async function assertPublicEndpointSafe(rawUrl: string): Promise<string> {
@@ -284,7 +600,7 @@ function persistGeneratedImageBuffer(buffer: Buffer, mimeType: string): string {
 async function downloadSafeRemoteImage(remoteUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
   const safeUrl = await assertPublicEndpointSafe(remoteUrl);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20_000);
+  const timeout = setTimeout(() => controller.abort(), 35_000);
   try {
     const resp = await fetch(safeUrl, { signal: controller.signal });
     if (!resp.ok) {
@@ -315,45 +631,56 @@ async function callUpstreamImageProvider(params: {
   prompt: string;
   ratio: string;
   negativePrompt?: string;
+  seed?: number;
+  promptExtend?: boolean;
 }): Promise<{ buffer: Buffer; mimeType: string }> {
-  const { model, apiKey, prompt, ratio, negativePrompt } = params;
+  const { model, apiKey, prompt, ratio, negativePrompt, seed, promptExtend } = params;
 
   if (model.provider === 'gemini') {
     const { GoogleGenAI } = await import('@google/genai');
-    const ai = new GoogleGenAI({ apiKey });
-    if (/imagen/i.test(model.modelName)) {
-      const response = await ai.models.generateImages({
-        model: model.modelName,
-        prompt,
-        config: {
-          numberOfImages: 1,
-          aspectRatio: ratio,
-          outputMimeType: 'image/png',
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
         },
-      });
-      const b64 = response.generatedImages?.[0]?.image?.imageBytes;
-      if (!b64) {
-        throw new Error('Gemini Imagen 未返回有效图像数据。');
-      }
-      return { buffer: Buffer.from(b64, 'base64'), mimeType: 'image/png' };
-    }
-    const response = await ai.models.generateContent({
-      model: model.modelName,
-      contents: prompt,
-      config: {
-        responseModalities: ['IMAGE'],
       },
     });
-    const parts = response.candidates?.[0]?.content?.parts ?? [];
-    for (const part of parts) {
-      if (part.inlineData?.data) {
-        return {
-          buffer: Buffer.from(part.inlineData.data, 'base64'),
-          mimeType: part.inlineData.mimeType || 'image/png',
-        };
+    const finalPrompt = negativePrompt?.trim()
+      ? `${prompt}\nAvoid: ${negativePrompt.trim()}`
+      : prompt;
+    const geminiConfig = buildGeminiImageConfig(model.modelName, ratio);
+    try {
+      const response = await ai.models.generateContent({
+        model: model.modelName,
+        contents: {
+          parts: [{ text: finalPrompt }],
+        },
+        config: geminiConfig,
+      });
+      const parts = response.candidates?.[0]?.content?.parts ?? [];
+      for (const part of parts) {
+        if (part.inlineData?.data) {
+          return {
+            buffer: Buffer.from(part.inlineData.data, 'base64'),
+            mimeType: part.inlineData.mimeType || 'image/png',
+          };
+        }
       }
+      throw new Error('Gemini 生图模型未返回图像数据，请确认所选模型为支持生图的 Gemini 模型。');
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (/PERMISSION_DENIED|API_KEY_INVALID|403|401/i.test(rawMsg)) {
+        throw new Error('Gemini API Key 无效或权限不足，请在 Settings > Secrets 或后台模型配置中检查已开启计费的 Gemini Key。');
+      }
+      if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
+        throw new Error('Gemini 生图额度或频率受限（429），请确认已绑定支持计费的 Gemini API Key 或稍后重试。');
+      }
+      if (/NOT_FOUND|404/i.test(rawMsg)) {
+        throw new Error(`Gemini 模型「${model.modelName}」不可用（404），请切换为 gemini-3.1-flash-lite-image 或 gemini-nano-banana-2.1。`);
+      }
+      throw err;
     }
-    throw new Error('Gemini 模型未返回图片内容，请确认模型名称支持生图。');
   }
 
   const safeBaseUrl = await assertPublicEndpointSafe(
@@ -367,11 +694,13 @@ async function callUpstreamImageProvider(params: {
     prompt,
     ratio,
     negativePrompt,
+    seed,
+    promptExtend,
   });
 
   const safeEndpoint = await assertPublicEndpointSafe(spec.endpoint);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 35_000);
+  const timeout = setTimeout(() => controller.abort(), 75_000);
   let payload: unknown;
   try {
     const resp = await fetch(safeEndpoint, {
@@ -394,7 +723,7 @@ async function callUpstreamImageProvider(params: {
     }
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('生图上游接口响应超时，请稍后重试或切换模型。');
+      throw new Error('生图上游接口响应超时（75s），请稍后重试或减少并发张数。');
     }
     throw err;
   } finally {
@@ -408,7 +737,7 @@ async function callUpstreamImageProvider(params: {
     const pollUrl = await assertPublicEndpointSafe(
       spec.taskStatusUrlTemplate.replace('{taskId}', encodeURIComponent(candidate.taskId))
     );
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 1500));
       const pollResp = await fetch(pollUrl, {
@@ -436,6 +765,109 @@ async function callUpstreamImageProvider(params: {
     return downloadSafeRemoteImage(candidate.url);
   }
   throw new Error(candidate.errorMessage || '生图服务未返回可用的图片结果。');
+}
+
+async function runVisualDirector(params: {
+  model: StoredImageModelRecord;
+  apiKey: string;
+  draft: CreationDraft;
+  purpose: (typeof PURPOSES)[number];
+  layout?: (typeof LAYOUTS)[number];
+  style?: StyleItem;
+  count: number;
+  textMode: ImageTextMode;
+}): Promise<VisualDirectorPlan | null> {
+  const { model, apiKey, draft, purpose, layout, style, count, textMode } = params;
+  const includeInImageText = textMode !== 'no-text';
+  const reserveWhitespaceHint = includeInImageText
+    ? '图内大字标题模式：严格仅在画面大片干净留白处绘入 1 组 2~8 字大号清晰中文主标题（信息图可附 2~3 个 2~4 字关键词），其余所有剧情与细节全部转为纯视觉画面，严禁小号文字、编号清单或英文字母。'
+    : '纯图无文字模式：完整饱满的纯净插画构图，绝对不要在画面中出现任何文字、招牌、编号或对话气泡。';
+
+  const messages = buildVisualDirectorMessages({
+    draft,
+    purpose,
+    layout,
+    style,
+    count,
+    includeInImageText,
+    reserveWhitespaceHint,
+  });
+
+  // Path 1: Zero-config DashScope qwen-plus using the already-configured Qwen API key
+  let attemptedQwenDirector = false;
+  if (model.provider === 'qwen' && apiKey) {
+    const chatUrl = deriveDashScopeChatEndpoint(model.baseUrl);
+    if (chatUrl) {
+      attemptedQwenDirector = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8_000);
+      try {
+        const safeChatUrl = await assertPublicEndpointSafe(chatUrl);
+        const resp = await fetch(safeChatUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: 'qwen-plus',
+            temperature: 0.25,
+            max_tokens: 1100,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: messages.system },
+              { role: 'user', content: messages.user },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          const rawContent = data?.choices?.[0]?.message?.content;
+          if (typeof rawContent === 'string' && rawContent.trim()) {
+            const parsed = parseVisualDirectorResponse(rawContent, count);
+            if (parsed) return parsed;
+          }
+        }
+      } catch {
+        // Silent fallback to deterministic compiler so image generation never stalls
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
+
+  // Path 2: Gemini Flash fallback if qwen-plus wasn't attempted and GEMINI_API_KEY is configured
+  if (!attemptedQwenDirector && isAiConfigured()) {
+    try {
+      const clientBundle = await getAiClient();
+      if (clientBundle) {
+        const result = await Promise.race([
+          clientBundle.ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: messages.user,
+            config: {
+              systemInstruction: messages.system,
+              responseMimeType: 'application/json',
+              thinkingConfig: { thinkingLevel: clientBundle.ThinkingLevel.LOW },
+            },
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
+        ]);
+        const rawText = result?.text;
+        if (typeof rawText === 'string' && rawText.trim()) {
+          const parsed = parseVisualDirectorResponse(rawText, count);
+          if (parsed) return parsed;
+        }
+      }
+    } catch {
+      // Silent fallback to deterministic compiler
+    }
+  }
+
+  return null;
 }
 
 async function testImageModelConnectivity(params: {
@@ -664,8 +1096,10 @@ async function getAiClient() {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  app.use(express.urlencoded({ extended: false, limit: '256kb' }));
 
   const adminAuth = new AdminAuthManager(ADMIN_AUTH_PATH, process.env.SESSION_SECRET);
+  const userAuth = new UserAuthManager(USER_ACCOUNTS_PATH, process.env.SESSION_SECRET);
 
   const extractBearerToken = (req: express.Request): string => {
     const header = req.headers.authorization;
@@ -680,6 +1114,18 @@ async function startServer() {
       res.status(401).json({ message: '此操作仅限已登录的管理员账号执行，请先登录管理后台。' });
       return;
     }
+    res.locals.adminUsername = verified.sub;
+    next();
+  };
+
+  const requireUserAuth: express.RequestHandler = (req, res, next) => {
+    const token = extractBearerToken(req);
+    const verified = userAuth.verifyToken(token);
+    if (!verified) {
+      res.status(401).json({ message: '请先使用邮箱或手机号登录后再继续操作。' });
+      return;
+    }
+    res.locals.userAccount = verified.account;
     next();
   };
 
@@ -747,12 +1193,698 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post('/api/admin/password', requireAdminAuth, (req, res) => {
+    const { currentPassword = '', newPassword = '' } = (req.body ?? {}) as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    const result = adminAuth.changePassword(
+      typeof currentPassword === 'string' ? currentPassword : '',
+      typeof newPassword === 'string' ? newPassword : ''
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ message: result.error });
+      return;
+    }
+    const oldToken = extractBearerToken(req);
+    if (oldToken) {
+      adminAuth.revokeToken(oldToken);
+    }
+    res.json({
+      ok: true,
+      token: result.token,
+      admin: { username: result.username, role: 'admin' as const },
+      message: '管理员密码已修改并刷新当前会话。',
+    });
+  });
+
+  // --- Public System Settings & Real Email Auth Endpoints ---
+  app.get('/api/settings/public', (_req, res) => {
+    res.json({ settings: toPublicSystemSettings(systemSettingsStore) });
+  });
+
+  app.post('/api/auth/send-code', async (req, res) => {
+    const { email = '', purpose = 'register' } = (req.body ?? {}) as {
+      email?: string;
+      purpose?: string;
+    };
+    const safePurpose: VerificationPurpose =
+      purpose === 'login' || purpose === 'reset' ? purpose : 'register';
+    const emailCheck = validateEmailAddress(email);
+    if (!emailCheck.ok) {
+      res.status(400).json({ message: emailCheck.error || '请输入有效的邮箱地址。' });
+      return;
+    }
+
+    if (!isEmailDeliveryConfigured(systemSettingsStore)) {
+      res.status(503).json({
+        code: 'EMAIL_SERVICE_UNCONFIGURED',
+        message: '管理员尚未配置邮件发信服务，请直接使用「邮箱 + 密码」注册或登录。',
+      });
+      return;
+    }
+
+    if (safePurpose === 'register') {
+      if (!systemSettingsStore.allowRegistration) {
+        res.status(403).json({ message: '当前站点暂未开放新用户注册。' });
+        return;
+      }
+      const existing = userAuth.getAccountByEmail(emailCheck.normalized);
+      if (existing?.passwordHash) {
+        res.status(409).json({ message: '该邮箱已注册，请直接登录。' });
+        return;
+      }
+    }
+
+    const otp = userAuth.createVerificationCode({
+      email: emailCheck.normalized,
+      purpose: safePurpose,
+    });
+    if (!otp.ok) {
+      res.status(otp.status).json({
+        message: otp.error,
+        retryAfterSeconds: otp.retryAfterSeconds,
+      });
+      return;
+    }
+
+    const siteTitle = systemSettingsStore.siteName || '画语 DrawNote';
+    const purposeLabel = safePurpose === 'register' ? '注册验证' : '登录验证';
+    const delivery = await sendTransactionalEmail(systemSettingsStore, {
+      to: otp.email,
+      subject: `[${otp.code}] ${siteTitle} 邮箱${purposeLabel}码`,
+      text: `您好，您的 ${siteTitle} 邮箱${purposeLabel}码为：${otp.code}，5 分钟内有效。如非本人操作请忽略此邮件。`,
+      html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 12px;font-size:18px;color:#1f1f1d;">${siteTitle} · 邮箱${purposeLabel}</h2><p style="font-size:14px;color:#555;line-height:1.6;">请使用下方 6 位数字验证码完成验证（5 分钟内有效）：</p><div style="margin:20px 0;padding:14px 18px;background:#f7f5ef;border-radius:6px;font-size:28px;font-weight:700;letter-spacing:6px;color:#1f1f1d;text-align:center;">${otp.code}</div><p style="font-size:12px;color:#888;">如非本人操作，请直接忽略此邮件。</p></div>`,
+    });
+
+    if (!delivery.ok) {
+      res.status(502).json({ message: delivery.message });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      expiresInSeconds: otp.expiresInSeconds,
+      message: '验证码已发送至你的邮箱，请在 5 分钟内查收。',
+    });
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const {
+      authType,
+      email = '',
+      phone = '',
+      password = '',
+      displayName = '',
+      verificationCode = '',
+    } = (req.body ?? {}) as {
+      authType?: string;
+      email?: string;
+      phone?: string;
+      password?: string;
+      displayName?: string;
+      verificationCode?: string;
+    };
+
+    const isPhoneFlow =
+      authType === 'phone' || (typeof phone === 'string' && phone.trim().length > 0 && !email.trim());
+
+    if (isPhoneFlow) {
+      const phoneCheck = validatePhoneNumber(phone);
+      if (!phoneCheck.ok) {
+        res.status(400).json({ message: phoneCheck.error || '请输入有效的 11 位手机号码。' });
+        return;
+      }
+      const reg = userAuth.registerPhoneUser({
+        phone: phoneCheck.normalized,
+        password: typeof password === 'string' ? password : '',
+        displayName: typeof displayName === 'string' ? displayName : '',
+        allowRegistration: systemSettingsStore.allowRegistration,
+      });
+      if (!reg.ok) {
+        res.status(reg.status).json({ message: reg.error });
+        return;
+      }
+      const quota = getOrCreateUserQuota(reg.account.accountKey, {
+        displayName: reg.account.displayName,
+        touchLogin: true,
+      });
+      res.status(201).json({
+        ok: true,
+        token: reg.token,
+        user: {
+          accountKey: reg.account.accountKey,
+          phone: reg.account.phone,
+          displayName: reg.account.displayName,
+          authType: 'phone' as const,
+          emailVerified: false,
+        },
+        quota,
+      });
+      return;
+    }
+
+    const emailCheck = validateEmailAddress(email);
+    if (!emailCheck.ok) {
+      res.status(400).json({ message: emailCheck.error || '请输入有效的邮箱地址。' });
+      return;
+    }
+
+    const requireVerify =
+      systemSettingsStore.requireEmailVerification && isEmailDeliveryConfigured(systemSettingsStore);
+    let emailVerified = false;
+    if (requireVerify) {
+      const codeRes = userAuth.verifyVerificationCode({
+        email: emailCheck.normalized,
+        purpose: 'register',
+        code: typeof verificationCode === 'string' ? verificationCode : '',
+      });
+      if (!codeRes.ok) {
+        res.status(codeRes.status).json({ message: codeRes.error });
+        return;
+      }
+      emailVerified = true;
+    }
+
+    const reg = userAuth.registerEmailUser({
+      email: emailCheck.normalized,
+      password: typeof password === 'string' ? password : '',
+      displayName: typeof displayName === 'string' ? displayName : '',
+      emailVerified,
+      allowRegistration: systemSettingsStore.allowRegistration,
+    });
+    if (!reg.ok) {
+      res.status(reg.status).json({ message: reg.error });
+      return;
+    }
+
+    const quota = getOrCreateUserQuota(reg.account.accountKey, {
+      displayName: reg.account.displayName,
+      touchLogin: true,
+    });
+
+    res.status(201).json({
+      ok: true,
+      token: reg.token,
+      user: {
+        accountKey: reg.account.accountKey,
+        email: reg.account.email,
+        displayName: reg.account.displayName,
+        authType: 'email' as const,
+        emailVerified: reg.account.emailVerified,
+      },
+      quota,
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const {
+      authType,
+      email = '',
+      phone = '',
+      password = '',
+    } = (req.body ?? {}) as {
+      authType?: string;
+      email?: string;
+      phone?: string;
+      password?: string;
+    };
+
+    const isPhoneFlow =
+      authType === 'phone' || (typeof phone === 'string' && phone.trim().length > 0 && !email.trim());
+
+    const result = isPhoneFlow
+      ? userAuth.loginPhonePassword({
+          phone: typeof phone === 'string' ? phone : '',
+          password: typeof password === 'string' ? password : '',
+        })
+      : userAuth.loginEmailPassword({
+          email: typeof email === 'string' ? email : '',
+          password: typeof password === 'string' ? password : '',
+        });
+
+    if (!result.ok) {
+      res.status(result.status).json({ message: result.error });
+      return;
+    }
+
+    const quota = getOrCreateUserQuota(result.account.accountKey, {
+      displayName: result.account.displayName,
+      touchLogin: true,
+    });
+
+    res.json({
+      ok: true,
+      token: result.token,
+      user: {
+        accountKey: result.account.accountKey,
+        email: result.account.email,
+        phone: result.account.phone,
+        displayName: result.account.displayName,
+        authType: result.account.authType === 'phone' ? 'phone' : 'email',
+        emailVerified: result.account.emailVerified,
+      },
+      quota,
+    });
+  });
+
+  app.post('/api/auth/login-code', (_req, res) => {
+    res.status(403).json({
+      message: '当前站点已关闭免密登录，请使用邮箱或手机号配合密码登录。',
+    });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const token = extractBearerToken(req);
+    const verified = userAuth.verifyToken(token);
+    if (!verified) {
+      res.status(401).json({ authenticated: false });
+      return;
+    }
+    const quota = getOrCreateUserQuota(verified.account.accountKey, {
+      displayName: verified.account.displayName,
+    });
+    res.json({
+      authenticated: true,
+      user: {
+        accountKey: verified.account.accountKey,
+        email: verified.account.email,
+        phone: verified.account.phone,
+        displayName: verified.account.displayName,
+        authType: verified.account.authType === 'phone' ? 'phone' : 'email',
+        emailVerified: verified.account.emailVerified,
+      },
+      quota,
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      userAuth.revokeToken(token);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/change-password', (req, res) => {
+    const token = extractBearerToken(req);
+    const verified = userAuth.verifyToken(token);
+    if (!verified) {
+      res.status(401).json({ message: '请先使用邮箱或手机号登录后再修改密码。' });
+      return;
+    }
+    const { currentPassword = '', newPassword = '' } = (req.body ?? {}) as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    const result = userAuth.changePassword({
+      accountKey: verified.account.accountKey,
+      currentPassword: typeof currentPassword === 'string' ? currentPassword : '',
+      newPassword: typeof newPassword === 'string' ? newPassword : '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ message: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      token: result.token,
+      message: '登录密码已更新。',
+    });
+  });
+
+  // --- Alipay Credit Purchase, Order Query & Official RSA2 Webhook ---
+  const fulfillPaidOrderAtomic = (params: {
+    orderNo: string;
+    alipayTradeNo?: string;
+    paidAmountFen?: number;
+  }) => {
+    const idx = paymentOrdersStore.findIndex((o) => o.orderNo === params.orderNo);
+    if (idx < 0) {
+      return { ok: false as const, status: 404, message: '未找到对应的充值订单。' };
+    }
+    const order = paymentOrdersStore[idx];
+    const currentQuota = getOrCreateUserQuota(order.accountKey, {
+      displayName: order.displayName,
+    });
+    const applied = applyPaidOrderToQuota({
+      order,
+      quota: currentQuota,
+      alipayTradeNo: params.alipayTradeNo,
+      paidAmountFen: params.paidAmountFen,
+    });
+    if (!applied.ok) {
+      return { ok: false as const, status: 400, message: applied.message };
+    }
+    if (!applied.alreadyPaid) {
+      const nextOrders = [...paymentOrdersStore];
+      nextOrders[idx] = applied.nextOrder;
+      savePaymentOrders(nextOrders);
+      saveUserQuotas({
+        ...userQuotasStore,
+        [order.accountKey]: applied.nextQuota,
+      });
+    }
+    return {
+      ok: true as const,
+      alreadyPaid: applied.alreadyPaid,
+      order: applied.nextOrder,
+      quota: applied.nextQuota,
+      message: applied.message,
+    };
+  };
+
+  app.get('/api/payments/plans', (_req, res) => {
+    const alipay = resolveEffectiveAlipayConfig(systemSettingsStore, process.env);
+    res.json({
+      plans: CREDIT_PLANS,
+      alipayMode: alipay.mode,
+      alipayConfigured: alipay.configured,
+    });
+  });
+
+  app.get('/api/payments/orders', requireUserAuth, (_req, res) => {
+    const account = res.locals.userAccount as StoredUserAccount;
+    const orders = paymentOrdersStore
+      .filter((o) => o.accountKey === account.accountKey)
+      .slice(0, 50);
+    res.json({ orders });
+  });
+
+  app.post('/api/payments/orders', requireUserAuth, (req, res) => {
+    const account = res.locals.userAccount as StoredUserAccount;
+    const { planId = '', isMobile = false } = (req.body ?? {}) as {
+      planId?: string;
+      isMobile?: boolean;
+    };
+    const alipay = resolveEffectiveAlipayConfig(systemSettingsStore, process.env);
+    const created = createPaymentOrderRecord({
+      accountKey: account.accountKey,
+      displayName: account.displayName,
+      planId: typeof planId === 'string' ? planId : '',
+      mode: alipay.mode,
+    });
+    if (!created.ok) {
+      res.status(400).json({ ok: false, message: created.message });
+      return;
+    }
+
+    let payUrl: string | undefined;
+    if ((alipay.mode === 'live' || alipay.mode === 'sandbox') && alipay.configured) {
+      const appOrigin =
+        process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL)
+          ? process.env.APP_URL.replace(/\/+$/, '')
+          : '';
+      const notifyUrl =
+        alipay.notifyUrl || (appOrigin ? `${appOrigin}/api/payments/alipay/notify` : undefined);
+      const returnUrl = appOrigin
+        ? `${appOrigin}/?alipay_order=${encodeURIComponent(created.order.orderNo)}`
+        : undefined;
+      try {
+        payUrl = buildAlipayCheckoutUrl({
+          appId: alipay.appId,
+          privateKey: alipay.privateKey,
+          gatewayUrl: alipay.gatewayUrl,
+          notifyUrl,
+          returnUrl,
+          order: created.order,
+          isMobile: Boolean(isMobile),
+        });
+      } catch {
+        res.status(500).json({
+          ok: false,
+          message: '支付宝应用私钥（RSA2）格式无法签名，请在管理后台检查密钥配置。',
+        });
+        return;
+      }
+    }
+
+    savePaymentOrders([created.order, ...paymentOrdersStore].slice(0, 1000));
+    res.status(201).json({
+      ok: true,
+      order: created.order,
+      payUrl,
+      mode: alipay.mode,
+    });
+  });
+
+  app.post('/api/payments/orders/:orderNo/demo-complete', requireUserAuth, (req, res) => {
+    const account = res.locals.userAccount as StoredUserAccount;
+    const alipay = resolveEffectiveAlipayConfig(systemSettingsStore, process.env);
+    if (alipay.mode !== 'demo') {
+      res.status(403).json({
+        ok: false,
+        message: '当前站点已启用真实支付宝通道，禁止使用演示完成接口。',
+      });
+      return;
+    }
+    const orderNo = typeof req.params.orderNo === 'string' ? req.params.orderNo.trim() : '';
+    const existing = paymentOrdersStore.find((o) => o.orderNo === orderNo);
+    if (!existing || existing.accountKey !== account.accountKey) {
+      res.status(404).json({ ok: false, message: '未找到对应的充值订单。' });
+      return;
+    }
+    if (existing.mode !== 'demo') {
+      res.status(403).json({ ok: false, message: '非演示模式订单不支持模拟完成。' });
+      return;
+    }
+    const outcome = fulfillPaidOrderAtomic({
+      orderNo,
+      paidAmountFen: existing.amountFen,
+    });
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ ok: false, message: outcome.message });
+      return;
+    }
+    res.json({
+      ok: true,
+      alreadyPaid: outcome.alreadyPaid,
+      order: outcome.order,
+      quota: outcome.quota,
+      message: outcome.message,
+    });
+  });
+
+  app.post('/api/payments/orders/:orderNo/sync', requireUserAuth, async (req, res) => {
+    const account = res.locals.userAccount as StoredUserAccount;
+    const orderNo = typeof req.params.orderNo === 'string' ? req.params.orderNo.trim() : '';
+    const existing = paymentOrdersStore.find((o) => o.orderNo === orderNo);
+    if (!existing || existing.accountKey !== account.accountKey) {
+      res.status(404).json({ ok: false, message: '未找到对应的充值订单。' });
+      return;
+    }
+    if (existing.status === 'paid') {
+      const quota = getOrCreateUserQuota(account.accountKey);
+      res.json({
+        ok: true,
+        paid: true,
+        order: existing,
+        quota,
+        message: `订单已支付成功，+${existing.credits} 积分已到账。`,
+      });
+      return;
+    }
+
+    const alipay = resolveEffectiveAlipayConfig(systemSettingsStore, process.env);
+    if ((alipay.mode === 'live' || alipay.mode === 'sandbox') && alipay.configured) {
+      try {
+        const queryUrl = buildAlipayTradeQueryUrl({
+          appId: alipay.appId,
+          privateKey: alipay.privateKey,
+          gatewayUrl: alipay.gatewayUrl,
+          orderNo: existing.orderNo,
+        });
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12_000);
+        try {
+          const upstream = await fetch(queryUrl, { signal: controller.signal });
+          const data = (await upstream.json()) as {
+            alipay_trade_query_response?: {
+              code?: string;
+              trade_status?: string;
+              trade_no?: string;
+              total_amount?: string;
+            };
+          };
+          const trade = data.alipay_trade_query_response;
+          if (
+            trade &&
+            trade.code === '10000' &&
+            (trade.trade_status === 'TRADE_SUCCESS' || trade.trade_status === 'TRADE_FINISHED')
+          ) {
+            const paidFen = Math.round(Number(trade.total_amount) * 100);
+            const outcome = fulfillPaidOrderAtomic({
+              orderNo: existing.orderNo,
+              alipayTradeNo: trade.trade_no,
+              paidAmountFen: Number.isFinite(paidFen) ? paidFen : undefined,
+            });
+            if (outcome.ok) {
+              res.json({
+                ok: true,
+                paid: true,
+                order: outcome.order,
+                quota: outcome.quota,
+                message: outcome.message,
+              });
+              return;
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {
+        // Return pending state gracefully so user can retry polling
+      }
+    }
+
+    const quota = getOrCreateUserQuota(account.accountKey);
+    res.json({
+      ok: true,
+      paid: false,
+      order: existing,
+      quota,
+      message: '订单暂未收到支付宝付款确认，如刚完成支付请稍候几秒再刷新。',
+    });
+  });
+
+  app.post('/api/payments/alipay/notify', (req, res) => {
+    const alipay = resolveEffectiveAlipayConfig(systemSettingsStore, process.env);
+    if (!alipay.configured || !alipay.publicKey) {
+      res.status(503).type('text/plain').send('failure');
+      return;
+    }
+
+    const rawBody = (req.body ?? {}) as Record<string, unknown>;
+    const params: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawBody)) {
+      if (typeof v === 'string') {
+        params[k] = v;
+      } else if (typeof v === 'number' || typeof v === 'boolean') {
+        params[k] = String(v);
+      }
+    }
+
+    if (!verifyAlipaySignatureRsa2(params, alipay.publicKey)) {
+      res.status(400).type('text/plain').send('failure');
+      return;
+    }
+    if (params.app_id !== alipay.appId) {
+      res.status(400).type('text/plain').send('failure');
+      return;
+    }
+
+    const tradeStatus = params.trade_status;
+    if (tradeStatus !== 'TRADE_SUCCESS' && tradeStatus !== 'TRADE_FINISHED') {
+      res.status(200).type('text/plain').send('success');
+      return;
+    }
+
+    const outTradeNo = params.out_trade_no?.trim() || '';
+    const paidAmountFen = Math.round(Number(params.total_amount) * 100);
+    if (!outTradeNo || !Number.isFinite(paidAmountFen)) {
+      res.status(400).type('text/plain').send('failure');
+      return;
+    }
+
+    const outcome = fulfillPaidOrderAtomic({
+      orderNo: outTradeNo,
+      alipayTradeNo: params.trade_no,
+      paidAmountFen,
+    });
+    if (!outcome.ok) {
+      res.status(400).type('text/plain').send('failure');
+      return;
+    }
+    res.status(200).type('text/plain').send('success');
+  });
+
+  app.get('/api/admin/payments/orders', requireAdminAuth, (_req, res) => {
+    const paidOrders = paymentOrdersStore.filter((o) => o.status === 'paid');
+    const totalRevenueFen = paidOrders.reduce((sum, o) => sum + o.amountFen, 0);
+    const totalCreditsSold = paidOrders.reduce((sum, o) => sum + o.credits, 0);
+    res.json({
+      orders: paymentOrdersStore.slice(0, 100),
+      summary: {
+        totalOrders: paymentOrdersStore.length,
+        paidOrders: paidOrders.length,
+        totalRevenueFen,
+        totalCreditsSold,
+      },
+    });
+  });
+
+  // --- Admin System Settings, Email Test & Config Backup ---
+  app.get('/api/admin/settings', requireAdminAuth, (_req, res) => {
+    res.json({
+      settings: toAdminSystemSettings(systemSettingsStore),
+      publicSettings: toPublicSystemSettings(systemSettingsStore),
+      adminAuthStatus: adminAuth.getStatus(),
+    });
+  });
+
+  app.put('/api/admin/settings', requireAdminAuth, (req, res) => {
+    const patch = (req.body ?? {}) as SystemSettingsUpdateInput;
+    const merged = mergeSystemSettings(systemSettingsStore, patch, formatServerTimestamp());
+    if (!merged.ok) {
+      res.status(400).json({ message: merged.message });
+      return;
+    }
+    saveSystemSettings(merged.next);
+    res.json({
+      ok: true,
+      settings: toAdminSystemSettings(systemSettingsStore),
+      publicSettings: toPublicSystemSettings(systemSettingsStore),
+      message: '系统与认证配置已保存并即时生效。',
+    });
+  });
+
+  app.post('/api/admin/settings/test-email', requireAdminAuth, async (req, res) => {
+    const { to = '' } = (req.body ?? {}) as { to?: string };
+    const emailCheck = validateEmailAddress(to);
+    if (!emailCheck.ok) {
+      res.status(400).json({ message: emailCheck.error || '请填写有效的测试收件邮箱。' });
+      return;
+    }
+    const siteTitle = systemSettingsStore.siteName || '画语 DrawNote';
+    const delivery = await sendTransactionalEmail(systemSettingsStore, {
+      to: emailCheck.normalized,
+      subject: `[测试邮件] ${siteTitle} 邮件服务连通性验证`,
+      text: `您好！这是一封来自 ${siteTitle} 管理后台的测试邮件。如果您收到此邮件，说明当前邮件发信服务已配置成功。发送时间：${formatServerTimestamp()}`,
+      html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:20px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 10px;font-size:16px;color:#1f1f1d;">${siteTitle} · 邮件服务测试成功</h2><p style="font-size:13px;color:#444;line-height:1.6;">收到此邮件表示管理后台配置的发信通道可正常工作，现已支持发送邮箱验证码。</p><p style="font-size:12px;color:#888;">发送时间：${formatServerTimestamp()}</p></div>`,
+    });
+    if (!delivery.ok) {
+      res.status(422).json({ ok: false, message: delivery.message });
+      return;
+    }
+    res.json({
+      ok: true,
+      message: `测试邮件已通过 ${delivery.provider.toUpperCase()} 成功发送至 ${emailCheck.normalized}。`,
+    });
+  });
+
+  app.get('/api/admin/backup', requireAdminAuth, (_req, res) => {
+    const envGeminiKey = process.env.GEMINI_API_KEY;
+    res.json({
+      exportedAt: formatServerTimestamp(),
+      systemSettings: toAdminSystemSettings(systemSettingsStore),
+      imageModels: imageModelsStore.map((m) => toAdminImageModel(m, envGeminiKey)),
+      usersOverview: buildAdminUsersOverview(userQuotasStore, new Date(), userAuth.getAllAccounts()),
+      redeemCodes: redeemCodesStore,
+      paymentOrders: paymentOrdersStore.slice(0, 200),
+      skillOverridesCount: {
+        patched: Object.keys(overridesStore.patches).length,
+        custom: overridesStore.custom.length,
+      },
+    });
+  });
+
   app.get('/api/health', (_req, res) => {
     const live = getLiveSkills();
     res.json({
       ok: true,
       aiAvailable: isAiConfigured(),
       availableImageModels: getEnabledPublicImageModels(),
+      publicSettings: toPublicSystemSettings(systemSettingsStore),
       skillsCount: live.length,
       layoutsCount: LAYOUTS.length,
       colorsCount: COLOR_PALETTES.length,
@@ -1020,14 +2152,183 @@ async function startServer() {
     }
   });
 
-  // --- Server-Side User Image Quota (5 Free Credits per User) ---
+  // --- Admin User Usage & Redeem Code Management ---
+  app.get('/api/admin/users', requireAdminAuth, (_req, res) => {
+    res.json({
+      overview: buildAdminUsersOverview(userQuotasStore, new Date(), userAuth.getAllAccounts()),
+    });
+  });
+
+  app.post('/api/admin/users/:accountKey/credits', requireAdminAuth, (req, res) => {
+    const rawParam = typeof req.params.accountKey === 'string' ? req.params.accountKey : '';
+    const accountKey = sanitizeAdminAccountKey(rawParam);
+    if (!accountKey || !userQuotasStore[accountKey]) {
+      res.status(404).json({ message: '未找到对应的登录用户记录。' });
+      return;
+    }
+    const body = req.body as { deltaCredits?: number; reason?: string };
+    const result = adjustUserCreditsByAdmin({
+      quota: userQuotasStore[accountKey],
+      deltaCredits: Number(body.deltaCredits),
+      reason: typeof body.reason === 'string' ? body.reason : '',
+      adminUsername: typeof res.locals.adminUsername === 'string' ? res.locals.adminUsername : 'admin',
+    });
+    if (!result.ok) {
+      res.status(400).json({ message: result.message });
+      return;
+    }
+    saveUserQuotas({
+      ...userQuotasStore,
+      [accountKey]: result.nextQuota,
+    });
+    res.json({
+      ok: true,
+      message: result.message,
+      user: normalizeUserQuotaRecord(result.nextQuota),
+      overview: buildAdminUsersOverview(userQuotasStore, new Date(), userAuth.getAllAccounts()),
+    });
+  });
+
+  app.patch('/api/admin/users/:accountKey/status', requireAdminAuth, (req, res) => {
+    const rawParam = typeof req.params.accountKey === 'string' ? req.params.accountKey : '';
+    const accountKey = sanitizeAdminAccountKey(rawParam);
+    if (!accountKey || (!userQuotasStore[accountKey] && !userAuth.getAccount(accountKey))) {
+      res.status(404).json({ message: '未找到对应的用户记录。' });
+      return;
+    }
+    const body = (req.body ?? {}) as { disabled?: boolean };
+    const disabled = Boolean(body.disabled);
+    const displayName = userQuotasStore[accountKey]?.displayName;
+    userAuth.adminSetAccountDisabled({ accountKey, disabled, displayName });
+    res.json({
+      ok: true,
+      message: disabled ? '已停用该用户账号并使其登录会话失效。' : '已重新启用该用户账号。',
+      overview: buildAdminUsersOverview(userQuotasStore, new Date(), userAuth.getAllAccounts()),
+    });
+  });
+
+  app.post('/api/admin/users/:accountKey/reset-password', requireAdminAuth, (req, res) => {
+    const rawParam = typeof req.params.accountKey === 'string' ? req.params.accountKey : '';
+    const accountKey = sanitizeAdminAccountKey(rawParam);
+    if (!accountKey) {
+      res.status(400).json({ message: '无效的用户标识。' });
+      return;
+    }
+    const body = (req.body ?? {}) as { newPassword?: string };
+    const result = userAuth.adminResetPassword({
+      accountKey,
+      newPassword: typeof body.newPassword === 'string' ? body.newPassword : '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ message: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      message: `已为 ${result.account.email || result.account.phone || result.account.displayName} 重置登录密码，旧会话已自动失效。`,
+      overview: buildAdminUsersOverview(userQuotasStore, new Date(), userAuth.getAllAccounts()),
+    });
+  });
+
+  app.get('/api/admin/redeem-codes', requireAdminAuth, (_req, res) => {
+    res.json({ codes: redeemCodesStore });
+  });
+
+  app.post('/api/admin/redeem-codes', requireAdminAuth, (req, res) => {
+    const body = (req.body ?? {}) as CreateRedeemCodesInput;
+    const existingSet = new Set(redeemCodesStore.map((item) => item.code.toUpperCase()));
+    const result = generateRedeemCodeBatch(
+      {
+        count: body.count,
+        credits: body.credits,
+        maxUses: body.maxUses,
+        prefix: body.prefix,
+        note: body.note,
+        expiresAt: body.expiresAt,
+        createdBy:
+          typeof res.locals.adminUsername === 'string' ? res.locals.adminUsername : 'admin',
+      },
+      existingSet
+    );
+    if (!result.ok) {
+      res.status(400).json({ message: result.message });
+      return;
+    }
+    const nextList = [...result.codes, ...redeemCodesStore];
+    saveRedeemCodes(nextList);
+    res.status(201).json({
+      created: result.codes,
+      codes: nextList,
+      message: `已生成 ${result.codes.length} 个兑换码（单码 +${result.codes[0].credits} 次额度）。`,
+    });
+  });
+
+  app.patch('/api/admin/redeem-codes/:code', requireAdminAuth, (req, res) => {
+    const targetCode = (req.params.code || '').trim().toUpperCase();
+    const existing = redeemCodesStore.find((c) => c.code.toUpperCase() === targetCode);
+    if (!existing) {
+      res.status(404).json({ message: '未找到对应的兑换码记录。' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      note?: string;
+      expiresAt?: string;
+    };
+    let nextExpiresAt = existing.expiresAt;
+    if (typeof body.expiresAt === 'string') {
+      const trimmed = body.expiresAt.trim();
+      if (!trimmed) {
+        nextExpiresAt = undefined;
+      } else {
+        const normalized = normalizeExpiryDate(trimmed);
+        if (!normalized) {
+          res.status(400).json({ message: '有效期格式无效，请使用 YYYY-MM-DD 格式。' });
+          return;
+        }
+        nextExpiresAt = normalized;
+      }
+    }
+
+    const updated: RedeemCodeRecord = {
+      ...existing,
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+      note: typeof body.note === 'string' ? body.note.trim().slice(0, 80) : existing.note,
+      expiresAt: nextExpiresAt,
+    };
+    const nextList = redeemCodesStore.map((c) =>
+      c.code.toUpperCase() === targetCode ? updated : c
+    );
+    saveRedeemCodes(nextList);
+    res.json({ record: updated, codes: nextList });
+  });
+
+  app.delete('/api/admin/redeem-codes/:code', requireAdminAuth, (req, res) => {
+    const targetCode = (req.params.code || '').trim().toUpperCase();
+    if (!redeemCodesStore.some((c) => c.code.toUpperCase() === targetCode)) {
+      res.status(404).json({ message: '未找到要删除的兑换码。' });
+      return;
+    }
+    const nextList = redeemCodesStore.filter((c) => c.code.toUpperCase() !== targetCode);
+    saveRedeemCodes(nextList);
+    res.json({ ok: true, codes: nextList });
+  });
+
+  // --- Server-Side User Image Quota (Configurable Free Credits per User) ---
   app.get('/api/quota', (req, res) => {
     const accountKey = sanitizeAccountKey(req.query.accountKey);
     if (!accountKey) {
       res.status(400).json({ message: '无效的用户账户标识。' });
       return;
     }
-    const quota = getOrCreateUserQuota(accountKey);
+    if (userAuth.isAccountDisabled(accountKey)) {
+      res.status(403).json({ code: 'ACCOUNT_DISABLED', message: '该账号已被管理员停用。' });
+      return;
+    }
+    const displayName =
+      typeof req.query.displayName === 'string' ? req.query.displayName : undefined;
+    const touchLogin = req.query.touch === 'login' || req.query.touch === '1';
+    const quota = getOrCreateUserQuota(accountKey, { displayName, touchLogin });
     res.json({ quota });
   });
 
@@ -1041,17 +2342,56 @@ async function startServer() {
       res.status(400).json({ ok: false, message: '请先登录有效账号。' });
       return;
     }
+    if (userAuth.isAccountDisabled(accountKey)) {
+      res.status(403).json({ ok: false, message: '该账号已被管理员停用，无法使用兑换码。' });
+      return;
+    }
+    const normalizedCode = typeof code === 'string' ? code.trim().toUpperCase() : '';
+    if (!normalizedCode) {
+      res.status(400).json({ ok: false, message: '请输入有效的兑换码。' });
+      return;
+    }
+
     const current = getOrCreateUserQuota(accountKey);
-    const result = redeemCodeOnQuota(current, typeof code === 'string' ? code : '');
+    const storedRecord = redeemCodesStore.find(
+      (item) => item.code.toUpperCase() === normalizedCode
+    );
+
+    if (storedRecord) {
+      const storedResult = redeemStoredCodeOnQuota({
+        quota: current,
+        codeRecord: storedRecord,
+      });
+      if (!storedResult.ok) {
+        res.status(400).json({ ok: false, message: storedResult.message, quota: current });
+        return;
+      }
+      saveUserQuotas({
+        ...userQuotasStore,
+        [accountKey]: storedResult.nextQuota,
+      });
+      saveRedeemCodes(
+        redeemCodesStore.map((item) =>
+          item.code.toUpperCase() === normalizedCode ? storedResult.nextCodeRecord : item
+        )
+      );
+      res.json({ ok: true, message: storedResult.message, quota: storedResult.nextQuota });
+      return;
+    }
+
+    const result = redeemCodeOnQuota(current, normalizedCode);
     if (!result.ok) {
       res.status(400).json({ ok: false, message: result.message, quota: current });
       return;
     }
     saveUserQuotas({
       ...userQuotasStore,
-      [accountKey]: result.nextQuota,
+      [accountKey]: {
+        ...result.nextQuota,
+        lastActiveAt: formatServerTimestamp(),
+      },
     });
-    res.json({ ok: true, message: result.message, quota: result.nextQuota });
+    res.json({ ok: true, message: result.message, quota: userQuotasStore[accountKey] });
   });
 
   app.get('/api/generated-images/:filename', (req, res) => {
@@ -1065,6 +2405,7 @@ async function startServer() {
       res.status(404).end();
       return;
     }
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.sendFile(fullPath);
   });
 
@@ -1369,10 +2710,18 @@ async function startServer() {
   // --- Prompt Generation Endpoint (reads LIVE configured Skills + Scene Rules + Scene Overrides) ---
   app.post('/api/prompts', async (req, res) => {
     try {
-      const { draft, format = 'cn_natural', mode = 'structured' } = req.body as {
+      const {
+        draft,
+        format = 'cn_natural',
+        mode = 'structured',
+        count: rawCount,
+        accountKey: rawAccountKey,
+      } = req.body as {
         draft?: CreationDraft;
         format?: PromptFormat;
         mode?: 'ai' | 'structured';
+        count?: GenerationCountOption;
+        accountKey?: string;
       };
 
       if (!draft || !draft.topic || !draft.topic.trim()) {
@@ -1380,13 +2729,28 @@ async function startServer() {
         return;
       }
 
+      const trackedAccountKey = sanitizeAccountKey(rawAccountKey);
       const safeFormat: PromptFormat =
         format === 'en_mj' || format === 'safe_style' ? format : 'cn_natural';
       const liveSkills = getLiveSkills();
+      const resolvedCount = resolveGenerationCount(rawCount ?? draft.batchCount);
 
       if (mode === 'structured') {
-        const prompt = buildStructuredPrompt(draft, safeFormat, liveSkills);
-        res.json({ prompt, usedAi: false, format: safeFormat });
+        const promptItems = buildMultiPromptSeries(draft, safeFormat, resolvedCount, liveSkills);
+        const combinedPrompt =
+          promptItems.length > 1
+            ? promptItems.map((item) => `【${item.label}】\n${item.text}`).join('\n\n---\n\n')
+            : promptItems[0]?.text ?? buildStructuredPrompt(draft, safeFormat, liveSkills);
+        if (trackedAccountKey) {
+          recordUserPromptUsage(trackedAccountKey);
+        }
+        res.json({
+          prompt: combinedPrompt,
+          promptItems,
+          count: resolvedCount,
+          usedAi: false,
+          format: safeFormat,
+        });
         return;
       }
 
@@ -1423,10 +2787,11 @@ async function startServer() {
           ? `输出一段可直接复制的中文生图提示词（分 3–4 个自然段）。严格禁止出现任何真实艺术家/插画师人名，只用纯视觉笔触、构图、纸张材质与光影语言描述画风。不要输出任何解释或前缀。`
           : `输出一段可直接复制到即梦、豆包或 GPT-4o 使用的高质量中文自然语言生图提示词（分 3–4 个自然段）。将用户的简短想法具体化为生动的画面主体、版面文字层级、笔触质感、色彩层次与光线氛围。禁止输出内部元指令或多余解释。`;
 
+      const uniqueSkillDelta = extractUniqueSkillDelta(style ?? undefined);
       const userBrief = [
+        `用户主题/文案（最高优先级，必须忠实还原其中的所有主体、动作与环境）：${draft.topic.trim()}`,
         `用途场景：${purpose.label}（画幅 ${ratio}）`,
         `场景画面纪律：${purpose.sceneRuleCn}`,
-        `用户主题/文案：${draft.topic.trim()}`,
         layout
           ? `版式要求（${layout.id} ${layout.title}）：${layout.promptStructureCn}`
           : draft.kind === 'pure-image'
@@ -1435,7 +2800,7 @@ async function startServer() {
         style
           ? `画风（${style.id} ${style.title}）：${style.visualTraitsCn}`
           : '画风要求：用户未锁定具体画风，请顺应主题意境与场景气质自然发挥出细腻耐看的插画质感',
-        style?.skillSystemPrompt ? `画风专属 Skill 指令：${style.skillSystemPrompt}` : '',
+        uniqueSkillDelta ? `画风补充 Skill 规范：${uniqueSkillDelta}` : '',
         sceneOverride ? `该画风针对「${purpose.label}」的专项适配规则：${sceneOverride}` : '',
         style?.negativePrompt ? `规避元素（负向约束）：${style.negativePrompt}` : '',
         safeFormat === 'safe_style' || !style?.referenceArtist
@@ -1479,139 +2844,520 @@ async function startServer() {
     }
   });
 
-  // --- Server-Side Image Generation Endpoint (5-Credit Quota + Admin Key) ---
-  app.post('/api/images/generate', async (req, res) => {
-    let reservedAccountKey: string | null = null;
-    let creditSource: CreditBucketSource | null = null;
-    try {
-      const {
-        accountKey: rawKey,
-        draft,
-        modelId,
-        format = 'cn_natural',
-      } = req.body as {
-        accountKey?: string;
-        draft?: Partial<CreationDraft>;
-        modelId?: string;
-        format?: PromptFormat;
+  const imageJobStore = new ImageJobStore();
+
+  type PreparedImageTask = {
+    accountKey: string;
+    selectedModel: StoredImageModelRecord;
+    effectiveKey: string;
+    liveSkills: StyleItem[];
+    safeFormat: PromptFormat;
+    safeTextMode: ImageTextMode;
+    resolvedCount: number;
+    normalizedDraft: CreationDraft;
+    selectedStyle: StyleItem | null;
+    selectedLayout: (typeof LAYOUTS)[number] | undefined;
+    purpose: (typeof PURPOSES)[number];
+    ratio: string;
+    reservedSources: CreditBucketSource[];
+    reservedQuota: ServerUserQuota;
+  };
+
+  function prepareAndReserveImageTask(body: {
+    accountKey?: string;
+    draft?: Partial<CreationDraft>;
+    modelId?: string;
+    format?: PromptFormat;
+    textMode?: ImageTextMode;
+    count?: GenerationCountOption;
+  }):
+    | { ok: true; task: PreparedImageTask }
+    | { ok: false; status: number; payload: Record<string, unknown> } {
+    const {
+      accountKey: rawKey,
+      draft,
+      modelId,
+      format = 'cn_natural',
+      textMode: rawTextMode,
+      count: rawCount,
+    } = body;
+
+    const accountKey = sanitizeAccountKey(rawKey);
+    if (!accountKey) {
+      return {
+        ok: false,
+        status: 401,
+        payload: { message: '请先登录账号后再使用站内生图功能。' },
       };
+    }
+    if (userAuth.isAccountDisabled(accountKey)) {
+      return {
+        ok: false,
+        status: 403,
+        payload: { code: 'ACCOUNT_DISABLED', message: '该账号已被管理员停用，无法发起生图任务。' },
+      };
+    }
+    if (!draft || typeof draft.topic !== 'string' || !draft.topic.trim()) {
+      return {
+        ok: false,
+        status: 400,
+        payload: { message: '请先填写想画的主题或文案内容。' },
+      };
+    }
 
-      const accountKey = sanitizeAccountKey(rawKey);
-      if (!accountKey) {
-        res.status(401).json({ message: '请先登录账号后再使用站内生图功能。' });
-        return;
-      }
-      if (!draft || typeof draft.topic !== 'string' || !draft.topic.trim()) {
-        res.status(400).json({ message: '请先填写想画的主题或文案内容。' });
-        return;
-      }
+    const enabledModels = imageModelsStore.filter((m) => {
+      if (!m.enabled) return false;
+      const { effectiveKey } = resolveModelKeyStatus(m, process.env.GEMINI_API_KEY);
+      return Boolean(effectiveKey);
+    });
 
-      const enabledModels = imageModelsStore.filter((m) => {
-        if (!m.enabled) return false;
-        const { effectiveKey } = resolveModelKeyStatus(m, process.env.GEMINI_API_KEY);
-        return Boolean(effectiveKey);
-      });
+    const selectedModel =
+      (modelId ? enabledModels.find((m) => m.id === modelId) : undefined) ??
+      enabledModels.find((m) => m.isDefault) ??
+      enabledModels[0];
 
-      const selectedModel =
-        (modelId ? enabledModels.find((m) => m.id === modelId) : undefined) ??
-        enabledModels.find((m) => m.isDefault) ??
-        enabledModels[0];
-
-      if (!selectedModel) {
-        res.status(503).json({
+    if (!selectedModel) {
+      return {
+        ok: false,
+        status: 503,
+        payload: {
           code: 'IMAGE_MODEL_UNCONFIGURED',
           message: '管理员尚未配置并启用生图模型 Key，请先在后台「生图模型与 Key」完成配置。',
-        });
-        return;
-      }
+        },
+      };
+    }
 
-      const { effectiveKey } = resolveModelKeyStatus(selectedModel, process.env.GEMINI_API_KEY);
-      if (!effectiveKey) {
-        res.status(503).json({
+    const { effectiveKey } = resolveModelKeyStatus(selectedModel, process.env.GEMINI_API_KEY);
+    if (!effectiveKey) {
+      return {
+        ok: false,
+        status: 503,
+        payload: {
           code: 'IMAGE_MODEL_UNCONFIGURED',
           message: '所选生图模型未配置有效 API Key。',
-        });
-        return;
-      }
-
-      const liveSkills = getLiveSkills();
-      const safeFormat: PromptFormat =
-        format === 'en_mj' || format === 'safe_style' ? format : 'cn_natural';
-      const safeKind: PurposeKind =
-        draft.kind && VALID_PURPOSE_KINDS.has(draft.kind) ? draft.kind : 'social-card';
-      const normalizedDraft: CreationDraft = {
-        kind: safeKind,
-        topic: draft.topic.trim(),
-        layoutId: typeof draft.layoutId === 'string' ? draft.layoutId : '',
-        styleId: typeof draft.styleId === 'string' ? draft.styleId : '',
-        primaryColorId: typeof draft.primaryColorId === 'string' ? draft.primaryColorId : '',
-        accentColorIds: Array.isArray(draft.accentColorIds)
-          ? draft.accentColorIds.filter((x): x is string => typeof x === 'string')
-          : [],
-        ratio: typeof draft.ratio === 'string' ? draft.ratio : '3:4',
+        },
       };
-      const selectedStyle = normalizedDraft.styleId
-        ? liveSkills.find((s) => s.id === normalizedDraft.styleId) ?? null
-        : null;
-      const purpose = PURPOSES.find((p) => p.id === normalizedDraft.kind) ?? PURPOSES[0];
-      const ratio =
-        normalizedDraft.ratio || selectedStyle?.defaultRatio || purpose.recommendedRatio || '3:4';
-      const promptText = buildStructuredPrompt(normalizedDraft, safeFormat, liveSkills);
+    }
 
-      // Reserve 1 credit synchronously BEFORE any async network call
-      const currentQuota = getOrCreateUserQuota(accountKey);
-      const reservation = reserveOneCredit(currentQuota, selectedModel.label);
-      if (!reservation.ok) {
-        res.status(402).json({
+    const liveSkills = getLiveSkills();
+    const safeFormat: PromptFormat =
+      format === 'en_mj' || format === 'safe_style' ? format : 'cn_natural';
+    const safeKind: PurposeKind =
+      draft.kind && VALID_PURPOSE_KINDS.has(draft.kind) ? draft.kind : 'social-card';
+    const rawCandidateMode = rawTextMode ?? draft.textMode;
+    const safeTextMode: ImageTextMode = normalizeImageTextMode(
+      rawCandidateMode === 'overlay' ||
+        rawCandidateMode === 'ai-title' ||
+        rawCandidateMode === 'no-text'
+        ? rawCandidateMode
+        : undefined,
+      safeKind
+    );
+    const resolvedCount = Math.min(
+      resolveGenerationCount(rawCount ?? draft.batchCount),
+      systemSettingsStore.maxBatchCount
+    );
+
+    const normalizedDraft: CreationDraft = {
+      kind: safeKind,
+      topic: draft.topic.trim(),
+      characterAnchor:
+        typeof draft.characterAnchor === 'string' && draft.characterAnchor.trim()
+          ? draft.characterAnchor.trim().slice(0, 180)
+          : undefined,
+      customImageText:
+        typeof draft.customImageText === 'string' && draft.customImageText.trim()
+          ? draft.customImageText.trim().slice(0, 140)
+          : undefined,
+      layoutId: typeof draft.layoutId === 'string' ? draft.layoutId : '',
+      styleId: typeof draft.styleId === 'string' ? draft.styleId : '',
+      primaryColorId: typeof draft.primaryColorId === 'string' ? draft.primaryColorId : '',
+      accentColorIds: Array.isArray(draft.accentColorIds)
+        ? draft.accentColorIds.filter((x): x is string => typeof x === 'string')
+        : [],
+      ratio: typeof draft.ratio === 'string' ? draft.ratio : '3:4',
+      textMode: safeTextMode,
+      batchCount: rawCount ?? draft.batchCount,
+    };
+    const selectedStyle = normalizedDraft.styleId
+      ? liveSkills.find((s) => s.id === normalizedDraft.styleId) ?? null
+      : null;
+    const selectedLayout =
+      normalizedDraft.kind !== 'pure-image' && normalizedDraft.layoutId
+        ? LAYOUTS.find((l) => l.id === normalizedDraft.layoutId)
+        : undefined;
+    const purpose = PURPOSES.find((p) => p.id === normalizedDraft.kind) ?? PURPOSES[0];
+    const ratio =
+      normalizedDraft.ratio || selectedStyle?.defaultRatio || purpose.recommendedRatio || '3:4';
+
+    // Reserve N credits synchronously BEFORE starting async work
+    const currentQuota = getOrCreateUserQuota(accountKey);
+    const reservation = reserveCredits(currentQuota, resolvedCount, selectedModel.label);
+    if (!reservation.ok) {
+      return {
+        ok: false,
+        status: 402,
+        payload: {
           code: 'QUOTA_EXHAUSTED',
           message: reservation.error,
           quota: currentQuota,
-        });
-        return;
-      }
-      saveUserQuotas({
-        ...userQuotasStore,
-        [accountKey]: reservation.nextQuota,
-      });
-      reservedAccountKey = accountKey;
-      creditSource = reservation.source;
+        },
+      };
+    }
+    saveUserQuotas({
+      ...userQuotasStore,
+      [accountKey]: reservation.nextQuota,
+    });
 
-      const { buffer, mimeType } = await callUpstreamImageProvider({
+    return {
+      ok: true,
+      task: {
+        accountKey,
+        selectedModel,
+        effectiveKey,
+        liveSkills,
+        safeFormat,
+        safeTextMode,
+        resolvedCount,
+        normalizedDraft,
+        selectedStyle,
+        selectedLayout,
+        purpose,
+        ratio,
+        reservedSources: reservation.sources,
+        reservedQuota: reservation.nextQuota,
+      },
+    };
+  }
+
+  async function executePreparedImageTask(
+    task: PreparedImageTask,
+    onProgress?: (
+      stage: Exclude<ImageJobStage, 'completed' | 'failed'>,
+      stageText: string,
+      completedCount?: number
+    ) => void
+  ): Promise<{ ok: true; payload: Record<string, unknown>; quota: ServerUserQuota } | { ok: false; message: string; quota: ServerUserQuota; refunded: boolean }> {
+    const {
+      accountKey,
+      selectedModel,
+      effectiveKey,
+      liveSkills,
+      safeFormat,
+      safeTextMode,
+      resolvedCount,
+      normalizedDraft,
+      selectedStyle,
+      selectedLayout,
+      purpose,
+      ratio,
+      reservedSources,
+      reservedQuota,
+    } = task;
+
+    try {
+      onProgress?.('director', '正在解析主题并规划分镜与版式构图…', 0);
+      const directorPlan = await runVisualDirector({
         model: selectedModel,
         apiKey: effectiveKey,
-        prompt: promptText,
-        ratio,
-        negativePrompt: selectedStyle?.negativePrompt,
+        draft: normalizedDraft,
+        purpose,
+        layout: selectedLayout,
+        style: selectedStyle ?? undefined,
+        count: resolvedCount,
+        textMode: safeTextMode,
       });
 
-      const imageUrl = persistGeneratedImageBuffer(buffer, mimeType);
-      const latestQuota = userQuotasStore[accountKey] ?? reservation.nextQuota;
-      res.json({
-        imageUrl,
-        promptText,
-        modelId: selectedModel.id,
-        modelLabel: selectedModel.label,
-        provider: selectedModel.provider,
-        ratio,
-        quota: latestQuota,
+      const resolvedCharacterSheet =
+        directorPlan?.characterSheet || normalizedDraft.characterAnchor || undefined;
+      const batchSeed = generateBatchSeed();
+
+      const promptItems = buildMultiPromptSeries(
+        normalizedDraft,
+        safeFormat,
+        resolvedCount,
+        liveSkills
+      );
+      const promptText =
+        promptItems.length > 1
+          ? promptItems.map((item) => `【${item.label}】\n${item.text}`).join('\n\n---\n\n')
+          : promptItems[0]?.text ?? buildStructuredPrompt(normalizedDraft, safeFormat, liveSkills);
+
+      const compiledSpecs = Array.from({ length: resolvedCount }, (_, idx) => {
+        const directedFrame = directorPlan?.frames[idx];
+        return buildImageGenerationSpec({
+          draft: normalizedDraft,
+          textMode: safeTextMode,
+          stylesOverride: liveSkills,
+          layoutsOverride: LAYOUTS,
+          provider: selectedModel.provider,
+          variationIndex: idx,
+          totalCount: resolvedCount,
+          characterSheet: resolvedCharacterSheet,
+          directedSceneDescription: directedFrame?.sceneDescription,
+          directedCameraComposition: directedFrame?.cameraAndComposition,
+          directedVisualMood: directorPlan?.visualMood,
+          directedFrameLabel: directedFrame?.label,
+          directedTextBindings:
+            safeTextMode === 'ai-title' ? directedFrame?.inImageTexts : undefined,
+          allowPromptExtend: false,
+        });
       });
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : '生图服务调用失败';
-      if (reservedAccountKey && creditSource) {
-        const latest = getOrCreateUserQuota(reservedAccountKey);
-        const refunded = refundOneCredit(latest, creditSource, reason);
+
+      onProgress?.(
+        'generating',
+        resolvedCount > 1
+          ? `正在调用「${selectedModel.label}」并行绘制 ${resolvedCount} 张成片…`
+          : `正在调用「${selectedModel.label}」绘制成片…`,
+        0
+      );
+
+      let completedCounter = 0;
+      const settled = await Promise.allSettled(
+        compiledSpecs.map(async (spec, idx) => {
+          const { buffer, mimeType } = await callUpstreamImageProvider({
+            model: selectedModel,
+            apiKey: effectiveKey,
+            prompt: spec.compiledPrompt,
+            ratio,
+            negativePrompt: spec.negativePrompt,
+            seed: batchSeed,
+            promptExtend: spec.promptExtend,
+          });
+          const imageUrl = persistGeneratedImageBuffer(buffer, mimeType);
+          completedCounter += 1;
+          onProgress?.(
+            'downloading',
+            resolvedCount > 1
+              ? `已完成 ${completedCounter}/${resolvedCount} 张，正在保存成片…`
+              : '画作已生成，正在保存高清成片…',
+            completedCounter
+          );
+          const item: GeneratedImageItem = {
+            imageUrl,
+            compiledPrompt: spec.compiledPrompt,
+            overlayConfig: spec.overlayConfig,
+            variationLabel: spec.variationLabel,
+            sceneBeat: directorPlan?.frames[idx]?.sceneDescription,
+            inImageTexts: spec.inImageTexts,
+          };
+          return item;
+        })
+      );
+
+      const succeeded: GeneratedImageItem[] = [];
+      const failedReasons: string[] = [];
+      for (const result of settled) {
+        if (result.status === 'fulfilled') {
+          succeeded.push(result.value);
+        } else {
+          failedReasons.push(
+            result.reason instanceof Error ? result.reason.message : '单张生图调用失败'
+          );
+        }
+      }
+
+      if (succeeded.length === 0) {
+        throw new Error(failedReasons[0] || '生图服务调用失败');
+      }
+
+      // Partial failure: refund failed slot credits automatically
+      const failedCount = resolvedCount - succeeded.length;
+      if (failedCount > 0) {
+        const latestBeforeRefund = getOrCreateUserQuota(accountKey);
+        const refundSlice = reservedSources.slice(succeeded.length);
+        const refundedQuota = refundCredits(
+          latestBeforeRefund,
+          refundSlice,
+          `批量生图中有 ${failedCount} 张失败，已自动退回`
+        );
         saveUserQuotas({
           ...userQuotasStore,
-          [reservedAccountKey]: refunded,
+          [accountKey]: refundedQuota,
         });
+      }
+
+      // Record successful generated image count & lastActiveAt
+      const currentAfterGen = getOrCreateUserQuota(accountKey);
+      const stampedQuota: ServerUserQuota = {
+        ...currentAfterGen,
+        imageSuccessCount:
+          Math.max(0, Number(currentAfterGen.imageSuccessCount) || 0) + succeeded.length,
+        lastActiveAt: formatServerTimestamp(),
+      };
+      saveUserQuotas({
+        ...userQuotasStore,
+        [accountKey]: stampedQuota,
+      });
+
+      const firstSpec = compiledSpecs[0];
+      const latestQuota = stampedQuota;
+      return {
+        ok: true,
+        quota: latestQuota,
+        payload: {
+          imageUrl: succeeded[0].imageUrl,
+          images: succeeded,
+          count: succeeded.length,
+          requestedCount: resolvedCount,
+          promptText,
+          promptItems,
+          compiledPrompt: succeeded[0].compiledPrompt,
+          characterSheet: resolvedCharacterSheet,
+          usedVisualDirector: Boolean(directorPlan),
+          seed: batchSeed,
+          textMode: firstSpec.textMode,
+          extractedCopy: firstSpec.extracted,
+          overlayConfig: succeeded[0].overlayConfig,
+          modelId: selectedModel.id,
+          modelLabel: selectedModel.label,
+          provider: selectedModel.provider,
+          ratio,
+          quota: latestQuota,
+        },
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '生图服务调用失败';
+      const latest = getOrCreateUserQuota(accountKey);
+      const refunded = refundCredits(latest, reservedSources, reason);
+      saveUserQuotas({
+        ...userQuotasStore,
+        [accountKey]: refunded,
+      });
+      return {
+        ok: false,
+        message: `生图失败（已自动退回 ${reservedSources.length} 次额度）：${reason}`,
+        quota: refunded,
+        refunded: true,
+      };
+    }
+  }
+
+  // --- Async Job-Based Image Generation (Prevents Reverse-Proxy Long-POST Connection Drops) ---
+  app.post('/api/images/jobs', (req, res) => {
+    try {
+      const prepared = prepareAndReserveImageTask(req.body ?? {});
+      if (!prepared.ok) {
+        res.status(prepared.status).json(prepared.payload);
+        return;
+      }
+
+      const { task } = prepared;
+      const job = imageJobStore.createJob({
+        accountKey: task.accountKey,
+        totalCount: task.resolvedCount,
+        modelLabel: task.selectedModel.label,
+        ratio: task.ratio,
+        textMode: task.safeTextMode,
+        quota: task.reservedQuota,
+      });
+
+      // Kick off background generation without holding the HTTP connection open
+      void executePreparedImageTask(task, (stage, stageText, completedCount) => {
+        imageJobStore.updateProgress(job.jobId, { stage, stageText, completedCount });
+      })
+        .then((outcome) => {
+          if (outcome.ok) {
+            imageJobStore.completeJob(job.jobId, outcome.payload, outcome.quota);
+          } else {
+            imageJobStore.failJob(job.jobId, {
+              error: outcome.message,
+              errorCode: 'IMAGE_GENERATION_FAILED',
+              refunded: outcome.refunded,
+              quota: outcome.quota,
+            });
+          }
+        })
+        .catch((unexpectedErr) => {
+          const reason =
+            unexpectedErr instanceof Error ? unexpectedErr.message : '后台生图任务异常终止';
+          const latest = getOrCreateUserQuota(task.accountKey);
+          const refunded = refundCredits(latest, task.reservedSources, reason);
+          saveUserQuotas({
+            ...userQuotasStore,
+            [task.accountKey]: refunded,
+          });
+          imageJobStore.failJob(job.jobId, {
+            error: `生图失败（已自动退回 ${task.reservedSources.length} 次额度）：${reason}`,
+            errorCode: 'IMAGE_GENERATION_ERROR',
+            refunded: true,
+            quota: refunded,
+          });
+        });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(202).json({
+        jobId: job.jobId,
+        status: job.status,
+        stage: job.stage,
+        stageText: job.stageText,
+        completedCount: job.completedCount,
+        totalCount: job.totalCount,
+        modelLabel: job.modelLabel,
+        quota: task.reservedQuota,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '生图任务创建失败';
+      res.status(500).json({
+        code: 'IMAGE_JOB_CREATE_ERROR',
+        message: `生图任务提交异常：${reason}`,
+      });
+    }
+  });
+
+  app.get('/api/images/jobs/:jobId', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const accountKey = sanitizeAccountKey(req.query.accountKey);
+    const jobId = typeof req.params.jobId === 'string' ? req.params.jobId.trim() : '';
+    if (!accountKey || !jobId) {
+      res.status(400).json({ message: '缺少有效的任务查询参数。' });
+      return;
+    }
+    const job = imageJobStore.getJob(jobId, accountKey);
+    if (!job) {
+      res.status(404).json({
+        code: 'JOB_NOT_FOUND',
+        message: '生图任务已过期或服务刚刚重启，请重新点击「生成图片」。',
+      });
+      return;
+    }
+    res.json({
+      jobId: job.jobId,
+      status: job.status,
+      stage: job.stage,
+      stageText: job.stageText,
+      completedCount: job.completedCount,
+      totalCount: job.totalCount,
+      modelLabel: job.modelLabel,
+      quota: job.quota,
+      result: job.status === 'completed' ? job.result : undefined,
+      error: job.status === 'failed' ? job.error : undefined,
+      errorCode: job.status === 'failed' ? job.errorCode : undefined,
+      refunded: job.status === 'failed' ? job.refunded : undefined,
+    });
+  });
+
+  // --- Synchronous Compatibility Endpoint (5-Credit Quota + Admin Key + 1-4 Batch Count) ---
+  app.post('/api/images/generate', async (req, res) => {
+    try {
+      const prepared = prepareAndReserveImageTask(req.body ?? {});
+      if (!prepared.ok) {
+        res.status(prepared.status).json(prepared.payload);
+        return;
+      }
+      const outcome = await executePreparedImageTask(prepared.task);
+      if (!outcome.ok) {
         res.status(422).json({
           code: 'IMAGE_GENERATION_FAILED',
-          message: `生图失败（已自动退回 1 次额度）：${reason}`,
-          refunded: true,
-          quota: refunded,
+          message: outcome.message,
+          refunded: outcome.refunded,
+          quota: outcome.quota,
         });
         return;
       }
+      res.json(outcome.payload);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : '生图服务调用失败';
       res.status(500).json({
         code: 'IMAGE_GENERATION_ERROR',
         message: `生图请求处理异常：${reason}`,
@@ -1619,10 +3365,34 @@ async function startServer() {
     }
   });
 
+  // Long-lived browser caching for immutable catalog thumbnails and artworks (speeds up repeat mobile loads)
+  app.use((req, res, next) => {
+    if (
+      req.method === 'GET' &&
+      (req.path.startsWith('/assets/thumbs/') ||
+        req.path.startsWith('/assets/aistudio/') ||
+        req.path.startsWith('/src/assets/images/'))
+    ) {
+      res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+    }
+    next();
+  });
+
   if (isProduction) {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '7d',
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

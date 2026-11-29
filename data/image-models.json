@@ -20,6 +20,25 @@
     "updatedAt": "2026/11/24 15:12:06"
   },
   {
+    "id": "gemini-default",
+    "label": "Gemini 生图",
+    "provider": "gemini",
+    "modelName": "gemini-3.1-flash-lite-image",
+    "baseUrl": "https://generativelanguage.googleapis.com",
+    "apiKey": "",
+    "enabled": false,
+    "isDefault": false,
+    "supportedRatios": [
+      "3:4",
+      "1:1",
+      "4:3",
+      "9:16",
+      "16:9",
+      "2:3",
+      "3:2"
+    ]
+  },
+  {
     "id": "jimeng-default",
     "label": "即梦 Seedream 生图",
     "provider": "jimeng",

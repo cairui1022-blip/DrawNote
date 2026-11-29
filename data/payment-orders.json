@@ -1,0 +1,16 @@
+[
+  {
+    "orderNo": "DN202611281133218A36FB6F",
+    "accountKey": "phone:13999990001",
+    "displayName": "channel_probe",
+    "planId": "starter-15",
+    "planName": "轻量体验包",
+    "credits": 15,
+    "amountFen": 990,
+    "priceYuan": "9.90",
+    "channel": "alipay",
+    "mode": "live",
+    "status": "pending",
+    "createdAt": "2026-11-28 11:33:21"
+  }
+]

@@ -43,7 +43,7 @@ export function PolicyView({ onBack }: PolicyViewProps) {
             02. 生图额度说明
           </h2>
           <p className="text-sm leading-relaxed text-[var(--ink-soft)]">
-            新账号首次注册建档即赠送 5 次生图额度，永不过期。站内生图上线后，仅在成功交付图片时扣除 1 次；任务失败或取消将自动退还，且优先消耗赠送额度。
+            新账号首次注册即赠送 5 次生图额度，永不过期。站内生图仅在成功出图时扣除 1 次；任务失败或取消将自动退还，且优先消耗赠送额度。
           </p>
         </section>
 
@@ -52,7 +52,7 @@ export function PolicyView({ onBack }: PolicyViewProps) {
             03. 数据存储与创作隐私
           </h2>
           <p className="text-sm leading-relaxed text-[var(--ink-soft)]">
-            账号名与邮箱仅用于身份识别、任务隔离与上线提醒通知。你的创作草稿、提示词记录及后续作品按账号严格隔离，退出登录不会丢失已保存的账号额度与记录。
+            账号名与邮箱仅用于身份识别与数据隔离。你的创作草稿、提示词记录及作品按账号严格隔离，退出登录不会丢失已保存的额度与记录。
           </p>
         </section>
 

@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { COLOR_PALETTES, LAYOUTS, PURPOSES, STYLES, UNIFIED_STYLE_TAGS } from '../data/catalog';
 import {
   applyQuickRefinementToPrompt,
   applyUserTemplateToDraft,
   buildStructuredPrompt,
   cleanPromptText,
+  extractUniqueSkillDelta,
   filterStyles,
   formatStyleSkillMarkdown,
   getLayoutsForKind,
@@ -417,6 +420,125 @@ test('Updated FB storybook styles reference local /assets/aistudio raster artwor
   }
 });
 
+test('All 170 layouts use local /src/assets/images/layouts/*.jpg files present on disk', () => {
+  assert.equal(LAYOUTS.length, 170);
+  const expectedFolder: Record<string, string> = {
+    SC: 'social-cards',
+    IG: 'infographics',
+    SB: 'comic-storyboards',
+    IP: 'ip-characters',
+    EC: 'ecommerce',
+  };
 
+  for (const layout of LAYOUTS) {
+    const prefix = layout.id.split('-')[0];
+    const folder = expectedFolder[prefix];
+    assert.ok(folder, `Unexpected layout id prefix for ${layout.id}`);
+    const imageUrl = layout.image;
+    assert.ok(typeof imageUrl === 'string' && imageUrl.length > 0, `Missing image for ${layout.id}`);
+    assert.equal(
+      /^https?:\/\//i.test(imageUrl),
+      false,
+      `Expected local image instead of remote URL for ${layout.id}: ${imageUrl}`
+    );
+    const expectedPath = `/src/assets/images/layouts/${folder}/${layout.id}.jpg`;
+    assert.equal(imageUrl, expectedPath, `Unexpected image path for ${layout.id}`);
+    const diskPath = path.resolve(process.cwd(), expectedPath.slice(1));
+    assert.equal(fs.existsSync(diskPath), true, `Missing local layout file on disk: ${diskPath}`);
+  }
+});
+
+test('All local style assets exist on disk with valid 1-3 color palettes, and FA/FB/FE/FF/FG/FH groups are 100% local', () => {
+  for (const style of STYLES) {
+    if (style.image.startsWith('/assets/aistudio/')) {
+      const diskPath = path.resolve(process.cwd(), 'public', style.image.slice(1));
+      assert.equal(fs.existsSync(diskPath), true, `Missing public style asset for ${style.id}: ${diskPath}`);
+    } else if (style.image.startsWith('/src/assets/images/')) {
+      const diskPath = path.resolve(process.cwd(), style.image.slice(1));
+      assert.equal(fs.existsSync(diskPath), true, `Missing src style asset for ${style.id}: ${diskPath}`);
+    }
+    assert.ok(
+      Array.isArray(style.palettePreview) && style.palettePreview.length >= 1 && style.palettePreview.length <= 3,
+      `Expected 1-3 palettePreview colors for ${style.id}`
+    );
+  }
+
+  for (const prefix of ['FA-', 'FB-', 'FC-', 'FE-', 'FF-', 'FG-', 'FH-']) {
+    const groupStyles = STYLES.filter((s) => s.id.startsWith(prefix));
+    assert.ok(groupStyles.length > 0, `Expected styles for ${prefix}`);
+    for (const style of groupStyles) {
+      assert.equal(
+        /^https?:\/\//i.test(style.image),
+        false,
+        `Expected ${style.id} to use a local image, got ${style.image}`
+      );
+    }
+  }
+
+  const updatedFdIds = [
+    'FD-002', 'FD-004', 'FD-005', 'FD-006', 'FD-007', 'FD-008', 'FD-009',
+    'FD-011', 'FD-012', 'FD-013', 'FD-014', 'FD-015', 'FD-017', 'FD-018',
+    'FD-019', 'FD-020', 'FD-021', 'FD-022', 'FD-023',
+  ];
+  for (const id of updatedFdIds) {
+    const style = STYLES.find((s) => s.id === id);
+    assert.ok(style, `Missing style ${id}`);
+    assert.ok(
+      style.image.startsWith(`/assets/aistudio/${id}`),
+      `Expected ${id} to use /assets/aistudio/${id}*, got ${style.image}`
+    );
+  }
+});
+
+test('extractUniqueSkillDelta and buildStructuredPrompt deduplicate FE-001 & GS-* Skill text, strip example scenes, and put user topic first', () => {
+  const feStyle = STYLES.find((s) => s.id === 'FE-001')!;
+  const gsStyle = STYLES.find((s) => s.id === 'GS-studio-ghibli')!;
+  assert.ok(feStyle && gsStyle);
+
+  // Built-in FE-001 skillSystemPrompt mirrors visualTraitsCn, so unique delta should be empty
+  assert.equal(extractUniqueSkillDelta(feStyle), '');
+
+  // Built-in GS-* skillSystemPrompt must never leak hardcoded 参考场景构图逻辑 example scenes
+  const gsDelta = extractUniqueSkillDelta(gsStyle);
+  assert.equal(gsDelta.includes('参考场景构图逻辑'), false);
+  assert.equal(gsDelta.includes('A lush green hillside'), false);
+
+  const feDraft: CreationDraft = {
+    kind: 'pure-image',
+    topic: '雨夜书店暖黄落地灯下，一只黑猫蜷缩在旧皮沙发上打盹',
+    layoutId: '',
+    styleId: 'FE-001',
+    primaryColorId: '',
+    accentColorIds: [],
+    ratio: '3:4',
+  };
+
+  const cnFe = buildStructuredPrompt(feDraft, 'cn_natural', STYLES);
+  const safeFe = buildStructuredPrompt(feDraft, 'safe_style', STYLES);
+
+  // User subject must come first
+  assert.ok(cnFe.startsWith('画面主题与故事内容（严格忠实绘制）：雨夜书店暖黄落地灯下'));
+  assert.ok(safeFe.startsWith('【核心内容（最高优先级）】严格围绕「雨夜书店暖黄落地灯下'));
+
+  // Zero separate redundant Skill block
+  assert.equal(cnFe.includes('画风 Skill 规范：'), false);
+  assert.equal(safeFe.includes('【Skill 执行规范】'), false);
+  assert.equal(cnFe.includes('补充技法要求'), false);
+
+  // GS style prompt must also have zero example-scene leakage
+  const cnGs = buildStructuredPrompt({ ...feDraft, styleId: 'GS-studio-ghibli' }, 'cn_natural', STYLES);
+  assert.equal(cnGs.includes('画风 Skill 规范：'), false);
+  assert.equal(cnGs.includes('参考场景构图逻辑'), false);
+  assert.equal(cnGs.includes('A lush green hillside'), false);
+
+  // Custom admin override on skillSystemPrompt is preserved via 补充技法要求
+  const customizedFe = STYLES.map((s) =>
+    s.id === 'FE-001'
+      ? { ...s, skillSystemPrompt: '加强焦墨枯笔飞白质感，纸面加入微弱洒金纹理' }
+      : s
+  );
+  const cnCustom = buildStructuredPrompt(feDraft, 'cn_natural', customizedFe);
+  assert.ok(cnCustom.includes('补充技法要求：加强焦墨枯笔飞白质感，纸面加入微弱洒金纹理'));
+});
 
 

@@ -11,9 +11,10 @@ interface TopBarProps {
     route: AppRoute,
     options?: { anchor?: string; accountTab?: 'credits' | 'tasks' | 'invites' | 'orders' }
   ) => void;
+  onOpenRecharge?: () => void;
 }
 
-export function TopBar({ route, session, isAdmin, onNavigate }: TopBarProps) {
+export function TopBar({ route, session, isAdmin, onNavigate, onOpenRecharge }: TopBarProps) {
   const totalCredits = session
     ? session.creditsGift + session.creditsRedeem + session.creditsPaid
     : 0;
@@ -108,7 +109,7 @@ export function TopBar({ route, session, isAdmin, onNavigate }: TopBarProps) {
                   : ''
               }`}
             >
-              任务与额度
+              任务与积分
             </button>
           )}
           {isAdmin && (
@@ -123,24 +124,38 @@ export function TopBar({ route, session, isAdmin, onNavigate }: TopBarProps) {
           )}
         </nav>
 
-        {/* Zone 3: Single crisp Sumi Ink primary action or account trigger */}
+        {/* Zone 3: Crisp account credits & Alipay recharge trigger */}
         <div className="flex shrink-0 items-center gap-2">
           {session ? (
-            <button
-              type="button"
-              onClick={() => onNavigate('account', { accountTab: 'credits' })}
-              className="flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--ink)] hover:bg-[var(--surface-alt)] md:min-h-0 md:gap-2 md:px-3.5 md:py-2"
-              aria-label={`我的账户，当前可用生图次数 ${totalCredits} 次`}
-            >
-              <User className="h-3.5 w-3.5 text-[var(--seal)]" aria-hidden="true" />
-              <span className="font-tabular font-semibold text-[var(--ink)]">
-                可用 {totalCredits} 次
-              </span>
-              <span aria-hidden="true" className="hidden text-[#cfc9bc] sm:inline">
-                /
-              </span>
-              <span className="hidden text-[var(--ink-soft)] sm:inline">我的账户</span>
-            </button>
+            <>
+              {onOpenRecharge && (
+                <button
+                  type="button"
+                  onClick={onOpenRecharge}
+                  className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[#1677FF] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#0e62db] md:min-h-0 md:px-3.5 md:py-2"
+                >
+                  <span className="inline-flex h-4 w-4 items-center justify-center rounded-[2px] bg-white/20 text-[10px] font-bold">
+                    支
+                  </span>
+                  <span>充值积分</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('account', { accountTab: 'credits' })}
+                className="flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--ink)] hover:bg-[var(--surface-alt)] md:min-h-0 md:gap-2 md:px-3.5 md:py-2"
+                aria-label={`我的账户，当前可用积分 ${totalCredits}`}
+              >
+                <User className="h-3.5 w-3.5 text-[var(--seal)]" aria-hidden="true" />
+                <span className="font-tabular font-semibold text-[var(--ink)]">
+                  {totalCredits} 积分
+                </span>
+                <span aria-hidden="true" className="hidden text-[#cfc9bc] sm:inline">
+                  /
+                </span>
+                <span className="hidden text-[var(--ink-soft)] sm:inline">我的账户</span>
+              </button>
+            </>
           ) : route === 'login' ? (
             <button
               type="button"

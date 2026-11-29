@@ -1,5 +1,5 @@
-import fullStylesData from './fullStyles.json';
-import fullLayoutsData from './fullLayouts.json';
+import fullStylesData from './fullStyles.json' with { type: 'json' };
+import fullLayoutsData from './fullLayouts.json' with { type: 'json' };
 import type {
   ColorGroup,
   ColorPaletteItem,

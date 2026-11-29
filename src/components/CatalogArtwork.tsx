@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { resolveCatalogImageUrl, type CatalogImageSize } from '../utils/imageAssetUrl';
 import type { ColorPaletteItem, LayoutItem, StyleItem } from '../types';
 
 const FALLBACK_BITMAP = '/src/assets/images/style_watercolor_storybook_1795328903873.jpg';
@@ -7,41 +8,53 @@ export function StyleArtwork({
   style,
   className = 'h-36 w-full',
   fit = 'cover',
+  size = 'thumb',
+  priority = false,
 }: {
   style: StyleItem;
   className?: string;
   fit?: 'cover' | 'contain';
+  size?: CatalogImageSize;
+  priority?: boolean;
 }) {
-  const [src, setSrc] = useState(style.image);
+  const preferredSrc = resolveCatalogImageUrl(style.image, size);
+  const [src, setSrc] = useState(preferredSrc);
+  const [loaded, setLoaded] = useState(false);
   const [exhausted, setExhausted] = useState(false);
 
   useEffect(() => {
-    setSrc(style.image);
+    setSrc(preferredSrc);
+    setLoaded(false);
     setExhausted(false);
-  }, [style.image]);
+  }, [preferredSrc]);
 
   return (
     <div
-      className={`relative flex items-center justify-center overflow-hidden bg-[#f4f1ea] ${className}`}
+      className={`relative flex items-center justify-center overflow-hidden bg-[#f0ece3] ${className}`}
     >
       {!exhausted ? (
         <img
           src={src}
           alt={`${style.title}风格示例`}
-          loading="lazy"
+          loading={priority ? 'eager' : 'lazy'}
+          decoding="async"
+          fetchPriority={priority ? 'high' : 'auto'}
           referrerPolicy="no-referrer"
+          onLoad={() => setLoaded(true)}
           onError={() => {
-            if (src !== FALLBACK_BITMAP) {
+            if (src !== style.image) {
+              setSrc(style.image);
+            } else if (src !== FALLBACK_BITMAP) {
               setSrc(FALLBACK_BITMAP);
             } else {
               setExhausted(true);
             }
           }}
-          className={
+          className={`${
             fit === 'contain'
               ? 'h-auto max-h-full w-auto max-w-full object-contain'
               : 'h-full w-full object-cover'
-          }
+          } transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}
         />
       ) : (
         <div
@@ -59,34 +72,52 @@ export function LayoutSchematic({
   layout,
   className = 'h-36 w-full',
   fit = 'cover',
+  size = 'thumb',
+  priority = false,
 }: {
   layout: LayoutItem;
   className?: string;
   fit?: 'cover' | 'contain';
+  size?: CatalogImageSize;
+  priority?: boolean;
 }) {
+  const preferredSrc = resolveCatalogImageUrl(layout.image, size);
+  const [src, setSrc] = useState(preferredSrc);
+  const [loaded, setLoaded] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
+    setSrc(preferredSrc);
+    setLoaded(false);
     setImgFailed(false);
-  }, [layout.image]);
+  }, [preferredSrc]);
 
   if (layout.image && !imgFailed) {
     return (
       <div
-        className={`relative flex items-center justify-center overflow-hidden bg-[#f4f1ea] ${className}`}
+        className={`relative flex items-center justify-center overflow-hidden bg-[#f0ece3] ${className}`}
         aria-label={`${layout.title}版式预览图`}
       >
         <img
-          src={layout.image}
+          src={src}
           alt={`${layout.title}版式示例`}
-          loading="lazy"
+          loading={priority ? 'eager' : 'lazy'}
+          decoding="async"
+          fetchPriority={priority ? 'high' : 'auto'}
           referrerPolicy="no-referrer"
-          onError={() => setImgFailed(true)}
-          className={
+          onLoad={() => setLoaded(true)}
+          onError={() => {
+            if (layout.image && src !== layout.image) {
+              setSrc(layout.image);
+            } else {
+              setImgFailed(true);
+            }
+          }}
+          className={`${
             fit === 'contain'
               ? 'h-auto max-h-full w-auto max-w-full object-contain'
               : 'h-full w-full object-cover'
-          }
+          } transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}
         />
       </div>
     );

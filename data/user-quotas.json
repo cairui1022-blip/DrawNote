@@ -139,5 +139,119 @@
         "createdAt": "2026/11/24 15:21:09"
       }
     ]
+  },
+  "username:林间画师": {
+    "accountKey": "username:林间画师",
+    "creditsGift": 5,
+    "creditsRedeem": 0,
+    "creditsPaid": 0,
+    "totalCredits": 5,
+    "usedCount": 0,
+    "redeemedCodes": [],
+    "creditLogs": [
+      {
+        "id": "log_welcome_1795621975026",
+        "title": "新用户赠送",
+        "detail": "首次登录建档，获赠 5 次生图额度",
+        "delta": "可用 +5",
+        "createdAt": "2026/11/25 15:52:55"
+      }
+    ],
+    "authType": "username",
+    "displayName": "林间画师",
+    "createdAt": "2026/11/25 15:52:55",
+    "lastActiveAt": "2026-11-26 15:56:27",
+    "loginCount": 4
+  },
+  "username:verify_user": {
+    "accountKey": "username:verify_user",
+    "creditsGift": 5,
+    "creditsRedeem": 0,
+    "creditsPaid": 0,
+    "totalCredits": 5,
+    "usedCount": 0,
+    "redeemedCodes": [],
+    "creditLogs": [
+      {
+        "id": "log_welcome_1795626576582",
+        "title": "新用户赠送",
+        "detail": "首次登录建档，获赠 5 次生图额度",
+        "delta": "可用 +5",
+        "createdAt": "2026/11/25 17:09:36"
+      }
+    ],
+    "authType": "username",
+    "displayName": "verify_user",
+    "createdAt": "2026/11/25 17:09:36",
+    "lastActiveAt": "2026-11-27 15:00:10",
+    "loginCount": 3
+  },
+  "username:verify_native_text": {
+    "accountKey": "username:verify_native_text",
+    "creditsGift": 5,
+    "creditsRedeem": 0,
+    "creditsPaid": 0,
+    "totalCredits": 5,
+    "usedCount": 0,
+    "redeemedCodes": [],
+    "creditLogs": [
+      {
+        "id": "log_welcome_1795627377313",
+        "title": "新用户赠送",
+        "detail": "首次登录建档，获赠 5 次生图额度",
+        "delta": "可用 +5",
+        "createdAt": "2026/11/25 17:22:57"
+      }
+    ]
+  },
+  "username:林间测试员": {
+    "accountKey": "username:林间测试员",
+    "creditsGift": 5,
+    "creditsRedeem": 0,
+    "creditsPaid": 0,
+    "totalCredits": 5,
+    "usedCount": 0,
+    "redeemedCodes": [],
+    "creditLogs": [
+      {
+        "id": "log_welcome_1795789647535",
+        "title": "新用户赠送",
+        "detail": "首次建档赠送 5 次免费生图额度",
+        "delta": "+5",
+        "createdAt": "2026-11-27 14:27:27"
+      }
+    ],
+    "displayName": "林间测试员",
+    "authType": "username",
+    "promptCount": 0,
+    "imageSuccessCount": 0,
+    "loginCount": 2,
+    "createdAt": "2026-11-27 14:27:27",
+    "lastActiveAt": "2026-11-27 14:27:27"
+  },
+  "phone:13999990001": {
+    "accountKey": "phone:13999990001",
+    "creditsGift": 5,
+    "creditsRedeem": 0,
+    "creditsPaid": 0,
+    "totalCredits": 5,
+    "usedCount": 0,
+    "redeemedCodes": [],
+    "creditLogs": [
+      {
+        "id": "log_welcome_1795865601593",
+        "title": "新用户赠送",
+        "detail": "首次建档赠送 5 次免费生图额度",
+        "delta": "+5",
+        "createdAt": "2026-11-28 11:33:21"
+      }
+    ],
+    "displayName": "channel_probe",
+    "authType": "phone",
+    "promptCount": 0,
+    "imageSuccessCount": 0,
+    "loginCount": 1,
+    "createdAt": "2026-11-28 11:33:21",
+    "lastActiveAt": "2026-11-28 11:33:21"
   }
 }

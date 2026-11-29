@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AccountView, type AccountTab } from './components/AccountView';
 import { AdminConsoleView } from './components/AdminConsoleView';
+import { AlipayRechargeModal } from './components/AlipayRechargeModal';
 import { LandingView } from './components/LandingView';
-import { LoginView } from './components/LoginView';
+import { LoginView, type LoginSuccessPayload } from './components/LoginView';
 import { PolicyView } from './components/PolicyView';
 import { ToastBanner, type ToastMessage } from './components/ToastBanner';
 import { MobileBottomNav, SiteFooter, TopBar, type AppRoute } from './components/TopBar';
@@ -17,15 +18,32 @@ import type {
   AdminUser,
   AuthMethod,
   CreationDraft,
+  GeneratedImageArtifact,
   ImageModelPublicConfig,
   PromptFormat,
   PromptHistoryRecord,
+  PublicSystemSettings,
   PurposeKind,
   ServerUserQuota,
   StyleItem,
   UserSession,
   UserTemplate,
 } from './types';
+
+const DEFAULT_PUBLIC_SETTINGS: PublicSystemSettings = {
+  siteName: '画语 DrawNote',
+  defaultAuthTab: 'email',
+  allowRegistration: true,
+  allowGuestUsernameLogin: false,
+  requireEmailVerification: false,
+  emailDeliveryReady: false,
+  defaultFreeCredits: 5,
+  maxBatchCount: 4,
+  announcementEnabled: false,
+  announcementText: '',
+  alipayMode: 'demo',
+  alipayConfigured: false,
+};
 
 const STORAGE_PREFIX = 'handraw_v7_';
 
@@ -63,15 +81,23 @@ function buildAccountKey(authType: AuthMethod, identifier: string): string {
 
 function normalizeLegacySession(raw: Partial<UserSession> | null): UserSession | null {
   if (!raw) return null;
-  if (raw.accountKey && raw.displayName && raw.authType) {
+  // Drop legacy passwordless username sessions now that only email & phone password accounts are allowed
+  if ((raw.authType as string) === 'username' || raw.accountKey?.startsWith('username:')) {
+    return null;
+  }
+  if (
+    raw.accountKey &&
+    raw.displayName &&
+    (raw.authType === 'email' || raw.authType === 'phone')
+  ) {
     return raw as UserSession;
   }
-  const email = raw.email || 'creator@handraw.app';
+  if (!raw.email) return null;
   return {
-    accountKey: buildAccountKey('email', email),
+    accountKey: buildAccountKey('email', raw.email),
     authType: 'email',
-    displayName: email,
-    email,
+    displayName: raw.displayName || raw.email,
+    email: raw.email,
     creditsGift: raw.creditsGift ?? 5,
     creditsRedeem: raw.creditsRedeem ?? 0,
     creditsPaid: raw.creditsPaid ?? 0,
@@ -93,7 +119,7 @@ function createNewSession(authType: AuthMethod, identifier: string): UserSession
     authType,
     displayName: cleanId,
     email: authType === 'email' ? cleanId : undefined,
-    username: authType === 'username' ? cleanId : undefined,
+    phone: authType === 'phone' ? cleanId : undefined,
     creditsGift: 5,
     creditsRedeem: 0,
     creditsPaid: 0,
@@ -106,7 +132,7 @@ function createNewSession(authType: AuthMethod, identifier: string): UserSession
       {
         id: `log_welcome_${Date.now()}`,
         title: '新用户赠送',
-        detail: authType === 'username' ? '账号名首次注册建档' : '邮箱首次验证建档',
+        detail: authType === 'phone' ? '手机号首次注册建档' : '邮箱首次注册建档',
         delta: '可用 +5',
         createdAt: now,
       },
@@ -117,20 +143,26 @@ function createNewSession(authType: AuthMethod, identifier: string): UserSession
 export default function App() {
   const [allSkills, setAllSkills] = useState<StyleItem[]>(STYLES);
   const [availableImageModels, setAvailableImageModels] = useState<ImageModelPublicConfig[]>([]);
+  const [publicSettings, setPublicSettings] = useState<PublicSystemSettings>(
+    DEFAULT_PUBLIC_SETTINGS
+  );
+
+  // User Bearer token is kept strictly in React memory (never localStorage)
+  const [userAuthToken, setUserAuthToken] = useState<string | null>(null);
+
+  // Alipay recharge modal state
+  const [rechargeModalOpen, setRechargeModalOpen] = useState(false);
+  const [rechargePlanId, setRechargePlanId] = useState<string | undefined>(undefined);
+  const [rechargeOrderNo, setRechargeOrderNo] = useState<string | null>(null);
+  const [ordersRefreshKey, setOrdersRefreshKey] = useState(0);
 
   const [accountsMap, setAccountsMap] = useState<Record<string, UserSession>>(() =>
     loadJson<Record<string, UserSession>>('accounts', {})
   );
 
-  const [session, setSession] = useState<UserSession | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    const existing = normalizeLegacySession(loadJson<Partial<UserSession> | null>('session', null));
-    if (existing) return existing;
-    if (params.get('autostart') === '1') {
-      return createNewSession('username', '林间画师');
-    }
-    return null;
-  });
+  const [session, setSession] = useState<UserSession | null>(() =>
+    normalizeLegacySession(loadJson<Partial<UserSession> | null>('session', null))
+  );
 
   // Admin session is held strictly in JS/React memory (never localStorage/sessionStorage)
   const [adminSession, setAdminSession] = useState<{
@@ -145,7 +177,8 @@ export default function App() {
       return 'admin';
     }
     if (params.get('autostart') === '1') {
-      return 'workbench';
+      const existing = normalizeLegacySession(loadJson<Partial<UserSession> | null>('session', null));
+      return existing ? 'workbench' : 'login';
     }
     return 'landing';
   });
@@ -172,9 +205,13 @@ export default function App() {
   });
   const [lastPrompt, setLastPrompt] = useState<{
     text: string;
+    promptItems?: Array<{ label: string; text: string }>;
     format: PromptFormat;
     usedAi: boolean;
   } | null>(() => loadJson('lastPrompt', null));
+  const [lastGeneratedImage, setLastGeneratedImage] = useState<GeneratedImageArtifact | null>(
+    () => loadJson<GeneratedImageArtifact | null>('lastGeneratedImage', null)
+  );
 
   const [favoriteStyleIds, setFavoriteStyleIds] = useState<string[]>(() =>
     loadJson<string[]>('favoriteStyles', [
@@ -212,13 +249,25 @@ export default function App() {
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!cancelled && data && Array.isArray(data.availableImageModels)) {
+        if (cancelled || !data) return;
+        if (Array.isArray(data.availableImageModels)) {
           setAvailableImageModels(data.availableImageModels);
+        }
+        if (data.publicSettings) {
+          setPublicSettings(data.publicSettings as PublicSystemSettings);
         }
       })
       .catch(() => {
         // Ignore health fetch failure
       });
+    // Handle Alipay return URL query (?alipay_order=...)
+    const params = new URLSearchParams(window.location.search);
+    const returnedOrderNo = params.get('alipay_order');
+    if (returnedOrderNo && /^DN[A-Z0-9_-]{8,40}$/i.test(returnedOrderNo)) {
+      setRechargeOrderNo(returnedOrderNo);
+      setRechargeModalOpen(true);
+    }
+
     return () => {
       cancelled = true;
     };
@@ -243,8 +292,26 @@ export default function App() {
     const accountKey = session?.accountKey;
     if (!accountKey) return;
     let cancelled = false;
-    fetch(`/api/quota?accountKey=${encodeURIComponent(accountKey)}`)
-      .then((res) => (res.ok ? res.json() : null))
+    const params = new URLSearchParams({
+      accountKey,
+      touch: 'login',
+    });
+    if (session?.displayName) {
+      params.set('displayName', session.displayName);
+    }
+    fetch(`/api/quota?${params.toString()}`)
+      .then(async (res) => {
+        if (res.status === 403) {
+          if (!cancelled) {
+            setSession(null);
+            setUserAuthToken(null);
+            setRoute('login');
+            showToast('该账号已被管理员停用，请切换其他账号登录。', 'info');
+          }
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
       .then((data) => {
         if (!cancelled && data?.quota) {
           applyServerQuotaToSession(data.quota as ServerUserQuota);
@@ -319,6 +386,10 @@ export default function App() {
   useEffect(() => {
     saveJson('lastPrompt', lastPrompt);
   }, [lastPrompt]);
+
+  useEffect(() => {
+    saveJson('lastGeneratedImage', lastGeneratedImage);
+  }, [lastGeneratedImage]);
 
   useEffect(() => {
     saveJson('favoriteStyles', favoriteStyleIds);
@@ -466,13 +537,30 @@ export default function App() {
   const handleLoginSuccess = ({
     authType,
     identifier,
-  }: {
-    authType: AuthMethod;
-    identifier: string;
-  }) => {
+    displayName,
+    token,
+    quota,
+  }: LoginSuccessPayload) => {
     const accountKey = buildAccountKey(authType, identifier);
     const existingAccount = accountsMap[accountKey];
-    const nextSession = existingAccount ?? createNewSession(authType, identifier);
+    const baseSession = existingAccount ?? createNewSession(authType, identifier);
+    const nextSession: UserSession = {
+      ...baseSession,
+      authType,
+      email: authType === 'email' ? identifier : baseSession.email,
+      phone: authType === 'phone' ? identifier : baseSession.phone,
+      displayName: displayName?.trim() || baseSession.displayName,
+      ...(quota
+        ? {
+            creditsGift: quota.creditsGift,
+            creditsRedeem: quota.creditsRedeem,
+            creditsPaid: quota.creditsPaid,
+            redeemedCodes: quota.redeemedCodes,
+            creditLogs: quota.creditLogs,
+          }
+        : {}),
+    };
+    setUserAuthToken(token ?? null);
     setSession(nextSession);
     setAccountsMap((prev) => ({ ...prev, [accountKey]: nextSession }));
     const savedAccountHistory = loadJson<PromptHistoryRecord[]>(`history_${accountKey}`, []);
@@ -480,12 +568,24 @@ export default function App() {
     const savedAccountTemplates = loadJson<UserTemplate[]>(`templates_${accountKey}`, []);
     setTemplates(savedAccountTemplates);
     setLastPrompt(null);
+    setLastGeneratedImage(null);
     if (pendingPreset) {
       applyPresetToDraft(pendingPreset);
       setPendingPreset(null);
     }
     setRoute('workbench');
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  const handleOpenRecharge = (planId?: string) => {
+    if (!session) {
+      setRoute('login');
+      showToast('请先使用邮箱或手机号登录账号后再充值积分', 'info');
+      return;
+    }
+    setRechargePlanId(planId);
+    setRechargeOrderNo(null);
+    setRechargeModalOpen(true);
   };
 
   const handleSaveTemplate = (template: UserTemplate) => {
@@ -523,15 +623,44 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    if (userAuthToken) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userAuthToken}` },
+      }).catch(() => {
+        // Ignore network errors on logout
+      });
+    }
+    setUserAuthToken(null);
     setSession(null);
     setLastPrompt(null);
+    setLastGeneratedImage(null);
     setRoute('landing');
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  const handleGeneratedImageChanged = (next: GeneratedImageArtifact | null) => {
+    setLastGeneratedImage(next);
+    if (!next) return;
+    setHistory((prev) =>
+      prev.map((rec) =>
+        rec.type === 'image' && rec.imageUrl === next.imageUrl
+          ? {
+              ...rec,
+              images: next.images ?? rec.images,
+              overlayConfig: next.overlayConfig,
+              textMode: next.textMode,
+              compiledPrompt: next.compiledPrompt ?? rec.compiledPrompt,
+            }
+          : rec
+      )
+    );
   };
 
   const handlePromptGenerated = (record: PromptHistoryRecord) => {
     setLastPrompt({
       text: record.promptText,
+      promptItems: record.promptItems,
       format: record.format,
       usedAi: record.usedAi,
     });
@@ -568,10 +697,6 @@ export default function App() {
     }
   };
 
-  const existingUsernames = Object.values(accountsMap)
-    .filter((acc) => acc.authType === 'username' && acc.username)
-    .map((acc) => acc.username!);
-
   const presetNotice = pendingPreset?.styleId
     ? `登录后将自动为你预选画风「${
         allSkills.find((s) => s.id === pendingPreset.styleId)?.title ?? '精选画风'
@@ -599,6 +724,7 @@ export default function App() {
         onAdminLogout={handleAdminLogout}
         onSkillsUpdated={(next) => setAllSkills(next)}
         onAvailableImageModelsChanged={setAvailableImageModels}
+        onPublicSettingsChanged={setPublicSettings}
         onBackToSite={() => {
           setRoute(session ? 'workbench' : 'landing');
           window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -621,7 +747,22 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen w-full min-w-0 flex-col overflow-x-clip bg-[var(--bg)] text-[var(--ink)]">
-      <TopBar route={route} session={session} isAdmin={isAdmin} onNavigate={handleNavigate} />
+      {publicSettings.announcementEnabled && publicSettings.announcementText && (
+        <div
+          role="region"
+          aria-label="站点公告"
+          className="border-b border-[#d6e2d5] bg-[#162921] px-4 py-2 text-center text-xs font-medium text-[#e4f2ea]"
+        >
+          {publicSettings.announcementText}
+        </div>
+      )}
+      <TopBar
+        route={route}
+        session={session}
+        isAdmin={isAdmin}
+        onNavigate={handleNavigate}
+        onOpenRecharge={() => handleOpenRecharge()}
+      />
 
       <main className="min-w-0 flex-1">
         {route === 'landing' && (
@@ -636,8 +777,8 @@ export default function App() {
 
         {route === 'login' && (
           <LoginView
+            publicSettings={publicSettings}
             presetNotice={presetNotice}
-            existingUsernames={existingUsernames}
             onSuccess={handleLoginSuccess}
             onOpenPolicy={() => handleNavigate('policy')}
             onOpenAdmin={() => handleNavigate('admin')}
@@ -653,6 +794,8 @@ export default function App() {
             draft={draft}
             onChangeDraft={setDraft}
             lastPrompt={lastPrompt}
+            lastGeneratedImage={lastGeneratedImage}
+            onGeneratedImageChanged={handleGeneratedImageChanged}
             onPromptGenerated={handlePromptGenerated}
             onSaveTemplate={handleSaveTemplate}
             favoriteStyleIds={favoriteStyleIds}
@@ -668,6 +811,7 @@ export default function App() {
               )
             }
             onOpenTasks={() => handleNavigate('account', { accountTab: 'tasks' })}
+            onOpenRecharge={() => handleOpenRecharge()}
             onNotify={showToast}
             isAdmin={isAdmin}
             onOpenSkillAdmin={isAdmin ? () => handleNavigate('admin') : undefined}
@@ -677,6 +821,8 @@ export default function App() {
         {route === 'account' && session && (
           <AccountView
             session={session}
+            userAuthToken={userAuthToken}
+            onUserTokenRefreshed={setUserAuthToken}
             styles={allSkills}
             activeTab={accountTab}
             history={history}
@@ -686,9 +832,26 @@ export default function App() {
               setDraft({ ...replayedDraft, accentColorIds: [...replayedDraft.accentColorIds] });
               setLastPrompt({
                 text: record.promptText,
+                promptItems: record.promptItems,
                 format: record.format,
                 usedAi: record.usedAi,
               });
+              if (record.type === 'image' && record.imageUrl) {
+                setLastGeneratedImage({
+                  imageUrl: record.imageUrl,
+                  images: record.images,
+                  promptText: record.promptText,
+                  compiledPrompt: record.compiledPrompt,
+                  characterSheet: record.characterSheet,
+                  usedVisualDirector: record.usedVisualDirector,
+                  seed: record.seed,
+                  modelLabel: record.modelLabel || '站内生图',
+                  ratio: replayedDraft.ratio,
+                  createdAt: record.createdAt,
+                  textMode: record.textMode ?? 'no-text',
+                  overlayConfig: record.overlayConfig,
+                });
+              }
               setRoute('workbench');
               window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
             }}
@@ -709,6 +872,8 @@ export default function App() {
             onDeleteTemplate={handleDeleteTemplate}
             onTogglePinTemplate={handleTogglePinTemplate}
             onRedeemCode={handleRedeemCode}
+            onOpenRecharge={(planId) => handleOpenRecharge(planId)}
+            ordersRefreshKey={ordersRefreshKey}
             onReturnWorkbench={() => handleNavigate('workbench')}
             onLogout={handleLogout}
           />
@@ -725,6 +890,28 @@ export default function App() {
         session={session}
         isAdmin={isAdmin}
         onNavigate={handleNavigate}
+      />
+      <AlipayRechargeModal
+        open={rechargeModalOpen}
+        session={session}
+        userAuthToken={userAuthToken}
+        initialPlanId={rechargePlanId}
+        initialOrderNo={rechargeOrderNo}
+        onClose={() => {
+          setRechargeModalOpen(false);
+          setRechargeOrderNo(null);
+        }}
+        onQuotaUpdated={(quota) => {
+          applyServerQuotaToSession(quota);
+        }}
+        onOrderCompleted={(order) => {
+          setOrdersRefreshKey((prev) => prev + 1);
+          showToast(`支付宝支付成功，+${order.credits} 积分已到账`);
+        }}
+        onRequireLogin={() => {
+          setRoute('login');
+          window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+        }}
       />
       <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
     </div>
