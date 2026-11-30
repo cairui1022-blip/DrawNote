@@ -65,9 +65,12 @@ import type {
 } from '../types';
 
 interface WorkbenchViewProps {
-  session: UserSession;
+  session: UserSession | null;
+  userAuthToken?: string | null;
+  onRequireLogin?: (reason?: string) => void;
   styles: StyleItem[];
   availableImageModels: ImageModelPublicConfig[];
+  maxBatchCount?: number;
   onQuotaUpdated: (quota: ServerUserQuota) => void;
   draft: CreationDraft;
   onChangeDraft: (next: CreationDraft) => void;
@@ -129,6 +132,8 @@ function getTinyRatioDims(ratio: string): { w: number; h: number } {
 
 export function WorkbenchView({
   session,
+  userAuthToken,
+  onRequireLogin,
   styles,
   availableImageModels,
   onQuotaUpdated,
@@ -149,6 +154,7 @@ export function WorkbenchView({
   onNotify,
   isAdmin,
   onOpenSkillAdmin,
+  maxBatchCount = 4,
 }: WorkbenchViewProps) {
   const [activeResultView, setActiveResultView] = useState<'image' | 'prompt'>(() =>
     lastGeneratedImage ? 'image' : 'prompt'
@@ -168,6 +174,15 @@ export function WorkbenchView({
   const isGenerating = generatingKind !== null;
   const [errorBanner, setErrorBanner] = useState<{ message: string } | null>(null);
   const [imageStageText, setImageStageText] = useState<string>('');
+  const [imageJobProgress, setImageJobProgress] = useState<{
+    jobId: string;
+    stage: string;
+    completedCount: number;
+    totalCount: number;
+  } | null>(null);
+  const [cancellingJob, setCancellingJob] = useState(false);
+  const [regeneratingFrameIndex, setRegeneratingFrameIndex] = useState<number | null>(null);
+  const activeJobCancelledRef = useRef(false);
   const [copied, setCopied] = useState(false);
   const [activePromptItemIndex, setActivePromptItemIndex] = useState(0);
   const isMountedRef = useRef(true);
@@ -228,9 +243,22 @@ export function WorkbenchView({
     [draft, activeStyles]
   );
 
+  const safeMaxBatchCount = Math.max(1, Math.min(4, Math.floor(maxBatchCount) || 4));
+  const allowedCountOptions = useMemo(
+    () =>
+      GENERATION_COUNT_OPTIONS.filter(
+        (opt) => opt.value === 'auto' || opt.value <= safeMaxBatchCount
+      ),
+    [safeMaxBatchCount]
+  );
+
   const activeTextMode: ImageTextMode = normalizeImageTextMode(draft.textMode, draft.kind);
-  const activeBatchCount: GenerationCountOption = draft.batchCount ?? 'auto';
-  const resolvedCount = resolveGenerationCount(activeBatchCount);
+  const rawBatchCount: GenerationCountOption = draft.batchCount ?? 'auto';
+  const activeBatchCount: GenerationCountOption =
+    rawBatchCount !== 'auto' && rawBatchCount > safeMaxBatchCount
+      ? (safeMaxBatchCount as GenerationCountOption)
+      : rawBatchCount;
+  const resolvedCount = Math.min(resolveGenerationCount(activeBatchCount), safeMaxBatchCount);
 
   useEffect(() => {
     setGeneratedImage(lastGeneratedImage);
@@ -261,7 +289,9 @@ export function WorkbenchView({
     });
   }, [availableImageModels]);
 
-  const totalCredits = session.creditsGift + session.creditsRedeem + session.creditsPaid;
+  const totalCredits = session
+    ? session.creditsGift + session.creditsRedeem + session.creditsPaid
+    : 0;
   const selectedImageModel =
     availableImageModels.find((m) => m.id === selectedModelId) ?? availableImageModels[0] ?? null;
 
@@ -337,6 +367,10 @@ export function WorkbenchView({
   };
 
   const handleOpenSaveCurrentTemplate = () => {
+    if (!session) {
+      onRequireLogin?.('登录后即可将当前参数组合保存为个人常用模板，并自动云端同步。');
+      return;
+    }
     const defaultName = `${selectedPurpose.label}${selectedStyle ? ` · ${selectedStyle.title}` : ' · 自由画风'}`;
     setTemplateModal({
       name: defaultName.slice(0, 24),
@@ -394,13 +428,16 @@ export function WorkbenchView({
     try {
       const response = await fetch('/api/prompts', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : {}),
+        },
         body: JSON.stringify({
           draft,
           format: targetFormat,
           mode: 'structured',
           count: activeBatchCount,
-          accountKey: session?.accountKey,
         }),
       });
       const data = await response.json();
@@ -473,7 +510,212 @@ export function WorkbenchView({
     }
   };
 
+  const buildAuthHeaders = (includeJson = false): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (includeJson) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (userAuthToken) {
+      headers.Authorization = `Bearer ${userAuthToken}`;
+    }
+    return headers;
+  };
+
+  const handleCancelActiveJob = async () => {
+    if (!imageJobProgress?.jobId || !session || cancellingJob) return;
+    setCancellingJob(true);
+    activeJobCancelledRef.current = true;
+    setImageStageText('正在中止任务并退回未完成额度…');
+    try {
+      await fetch(`/api/images/jobs/${encodeURIComponent(imageJobProgress.jobId)}/cancel`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(true),
+        body: JSON.stringify({}),
+      });
+    } catch {
+      // Ignore network hiccup; poll loop will stop immediately via ref
+    }
+  };
+
+  const refreshLatestQuota = async () => {
+    try {
+      const resp = await fetch('/api/quota', {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(false),
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { quota?: ServerUserQuota };
+      if (data?.quota && isMountedRef.current) {
+        onQuotaUpdated(data.quota);
+      }
+    } catch {
+      // Best-effort quota sync
+    }
+  };
+
+  const pollImageJobUntilDone = async (
+    jobId: string,
+    maxWaitMs: number,
+    onTick?: (pollData: Record<string, unknown>) => void
+  ): Promise<
+    | { ok: true; data: Record<string, unknown> }
+    | { ok: false; message: string; cancelled?: boolean; unauthorized?: boolean }
+  > => {
+    const pollDeadline = Date.now() + maxWaitMs;
+    let consecutiveNetworkErrors = 0;
+    let cancelGraceDeadline: number | null = null;
+
+    while (Date.now() < pollDeadline) {
+      const waitMs = activeJobCancelledRef.current || cancelGraceDeadline !== null ? 500 : 1500;
+      await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+      if (!isMountedRef.current) {
+        return { ok: false, message: '页面已切换', cancelled: true };
+      }
+      if (activeJobCancelledRef.current && cancelGraceDeadline === null) {
+        cancelGraceDeadline = Date.now() + 12_000;
+      }
+
+      const pollController = new AbortController();
+      const pollTimeoutId = window.setTimeout(() => pollController.abort(), 12_000);
+      try {
+        const pollResp = await fetch(`/api/images/jobs/${encodeURIComponent(jobId)}`, {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: buildAuthHeaders(false),
+          signal: pollController.signal,
+        });
+        window.clearTimeout(pollTimeoutId);
+        const pollRaw = await pollResp.text();
+        let pollData: Record<string, unknown> = {};
+        try {
+          pollData = pollRaw ? (JSON.parse(pollRaw) as Record<string, unknown>) : {};
+        } catch {
+          pollData = {};
+        }
+
+        if (pollResp.status === 401) {
+          return {
+            ok: false,
+            unauthorized: true,
+            message: '登录状态已失效，请重新登录后查看或发起生图任务。',
+          };
+        }
+
+        if (!pollResp.ok) {
+          if (pollResp.status >= 500 && consecutiveNetworkErrors < 5) {
+            consecutiveNetworkErrors += 1;
+            continue;
+          }
+          if (activeJobCancelledRef.current) {
+            await refreshLatestQuota();
+            return {
+              ok: false,
+              cancelled: true,
+              message: '生图任务已中止，未消耗额度已自动退回。',
+            };
+          }
+          return {
+            ok: false,
+            message:
+              (typeof pollData.message === 'string' && pollData.message) ||
+              `生图状态查询异常（HTTP ${pollResp.status}），请稍后重试。`,
+          };
+        }
+
+        consecutiveNetworkErrors = 0;
+        if (pollData.quota) {
+          onQuotaUpdated(pollData.quota as ServerUserQuota);
+        }
+        onTick?.(pollData);
+
+        if (pollData.status === 'completed' && pollData.result && typeof pollData.result === 'object') {
+          return { ok: true, data: pollData.result as Record<string, unknown> };
+        }
+        if (pollData.status === 'cancelled') {
+          if (pollData.refunded === true) {
+            return {
+              ok: false,
+              cancelled: true,
+              message:
+                (typeof pollData.error === 'string' && pollData.error) ||
+                '生图任务已中止，未消耗额度已自动退回。',
+            };
+          }
+          if (cancelGraceDeadline === null) {
+            cancelGraceDeadline = Date.now() + 12_000;
+          }
+          if (Date.now() < cancelGraceDeadline) {
+            continue;
+          }
+          await refreshLatestQuota();
+          return {
+            ok: false,
+            cancelled: true,
+            message:
+              (typeof pollData.error === 'string' && pollData.error) ||
+              '生图任务已中止，未消耗额度已自动退回。',
+          };
+        }
+        if (pollData.status === 'failed') {
+          return {
+            ok: false,
+            message:
+              (typeof pollData.error === 'string' && pollData.error) ||
+              '生图服务执行失败，已自动退回本次额度。',
+          };
+        }
+        if (activeJobCancelledRef.current && cancelGraceDeadline !== null && Date.now() >= cancelGraceDeadline) {
+          await refreshLatestQuota();
+          return {
+            ok: false,
+            cancelled: true,
+            message: '已请求中止当前生图任务，额度将在后台释放后自动退回。',
+          };
+        }
+      } catch {
+        window.clearTimeout(pollTimeoutId);
+        consecutiveNetworkErrors += 1;
+        if (consecutiveNetworkErrors >= 6) {
+          if (activeJobCancelledRef.current) {
+            await refreshLatestQuota();
+            return {
+              ok: false,
+              cancelled: true,
+              message: '已中止当前生图任务，额度已同步更新。',
+            };
+          }
+          return {
+            ok: false,
+            message: '生图进度查询连续多次网络中断，请刷新页面后重试或先使用「生成提示词」。',
+          };
+        }
+      }
+    }
+
+    if (activeJobCancelledRef.current) {
+      await refreshLatestQuota();
+      return {
+        ok: false,
+        cancelled: true,
+        message: '生图任务已中止，未消耗额度已自动退回。',
+      };
+    }
+
+    return {
+      ok: false,
+      message: '生图耗时较长暂未完成，请稍后减少生成张数重试或先使用「生成提示词」。',
+    };
+  };
+
   const runImageGeneration = async () => {
+    if (!session) {
+      onRequireLogin?.('登录后即可使用站内 AI 直接生图（新账号自带初始生图积分），当前画案参数已为你保留。');
+      return;
+    }
     if (!draft.topic.trim()) {
       setErrorBanner({ message: '请先在左侧写下你想画的主题内容，或点击右侧灵感示例一键填充。' });
       return;
@@ -491,8 +733,16 @@ export function WorkbenchView({
       return;
     }
 
+    activeJobCancelledRef.current = false;
+    setCancellingJob(false);
     setGeneratingKind('image');
     setImageStageText('正在提交生图任务…');
+    setImageJobProgress({
+      jobId: '',
+      stage: 'preparing',
+      completedCount: 0,
+      totalCount: resolvedCount,
+    });
     setActiveResultView('image');
     setErrorBanner(null);
     setCopied(false);
@@ -503,9 +753,9 @@ export function WorkbenchView({
     try {
       const submitResp = await fetch('/api/images/jobs', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(true),
         body: JSON.stringify({
-          accountKey: session.accountKey,
           draft: { ...draft, textMode: activeTextMode, batchCount: activeBatchCount },
           modelId: selectedImageModel?.id,
           format,
@@ -515,6 +765,11 @@ export function WorkbenchView({
         signal: submitController.signal,
       });
       window.clearTimeout(submitTimeoutId);
+
+      if (submitResp.status === 401) {
+        onRequireLogin?.('登录状态已失效，请重新登录后继续生图，当前画案参数已为你保留。');
+        return;
+      }
 
       const submitRaw = await submitResp.text();
       let submitData: Record<string, unknown> = {};
@@ -539,91 +794,41 @@ export function WorkbenchView({
       if (typeof submitData.stageText === 'string' && submitData.stageText) {
         setImageStageText(submitData.stageText);
       }
+      setImageJobProgress({
+        jobId,
+        stage: typeof submitData.stage === 'string' ? submitData.stage : 'preparing',
+        completedCount: typeof submitData.completedCount === 'number' ? submitData.completedCount : 0,
+        totalCount: typeof submitData.totalCount === 'number' ? submitData.totalCount : resolvedCount,
+      });
 
-      // Poll lightweight status endpoint every 1.5s; eliminates long-POST reverse-proxy drops
-      const maxWaitMs = resolvedCount > 1 ? 180_000 : 120_000;
-      const pollDeadline = Date.now() + maxWaitMs;
-      let consecutiveNetworkErrors = 0;
-      let data: Record<string, unknown> | null = null;
-
-      while (Date.now() < pollDeadline) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
-        if (!isMountedRef.current) return;
-
-        const pollController = new AbortController();
-        const pollTimeoutId = window.setTimeout(() => pollController.abort(), 12_000);
-        try {
-          const pollResp = await fetch(
-            `/api/images/jobs/${encodeURIComponent(jobId)}?accountKey=${encodeURIComponent(
-              session.accountKey
-            )}`,
-            {
-              method: 'GET',
-              cache: 'no-store',
-              signal: pollController.signal,
-            }
-          );
-          window.clearTimeout(pollTimeoutId);
-          const pollRaw = await pollResp.text();
-          let pollData: Record<string, unknown> = {};
-          try {
-            pollData = pollRaw ? (JSON.parse(pollRaw) as Record<string, unknown>) : {};
-          } catch {
-            pollData = {};
-          }
-
-          if (!pollResp.ok) {
-            if (pollResp.status >= 500 && consecutiveNetworkErrors < 5) {
-              consecutiveNetworkErrors += 1;
-              continue;
-            }
-            setErrorBanner({
-              message:
-                (typeof pollData.message === 'string' && pollData.message) ||
-                `生图状态查询异常（HTTP ${pollResp.status}），请稍后重试。`,
-            });
-            return;
-          }
-
-          consecutiveNetworkErrors = 0;
-          if (pollData.quota) {
-            onQuotaUpdated(pollData.quota as ServerUserQuota);
-          }
+      const pollOutcome = await pollImageJobUntilDone(
+        jobId,
+        resolvedCount > 1 ? 180_000 : 120_000,
+        (pollData) => {
           if (typeof pollData.stageText === 'string' && pollData.stageText) {
             setImageStageText(pollData.stageText);
           }
-
-          if (pollData.status === 'completed' && pollData.result && typeof pollData.result === 'object') {
-            data = pollData.result as Record<string, unknown>;
-            break;
-          }
-          if (pollData.status === 'failed') {
-            setErrorBanner({
-              message:
-                (typeof pollData.error === 'string' && pollData.error) ||
-                '生图服务执行失败，已自动退回本次额度。',
-            });
-            return;
-          }
-        } catch {
-          window.clearTimeout(pollTimeoutId);
-          consecutiveNetworkErrors += 1;
-          if (consecutiveNetworkErrors >= 6) {
-            setErrorBanner({
-              message: '生图进度查询连续多次网络中断，请刷新页面后重试或先使用「生成提示词」。',
-            });
-            return;
-          }
+          setImageJobProgress({
+            jobId,
+            stage: typeof pollData.stage === 'string' ? pollData.stage : 'generating',
+            completedCount: typeof pollData.completedCount === 'number' ? pollData.completedCount : 0,
+            totalCount: typeof pollData.totalCount === 'number' ? pollData.totalCount : resolvedCount,
+          });
         }
-      }
+      );
 
-      if (!data) {
-        setErrorBanner({
-          message: '生图耗时较长暂未完成，请稍后减少生成张数重试或先使用「生成提示词」。',
-        });
+      if (!pollOutcome.ok) {
+        if (pollOutcome.unauthorized) {
+          onRequireLogin?.('登录状态已失效，请重新登录后继续生图，当前画案参数已为你保留。');
+        } else if (pollOutcome.cancelled) {
+          onNotify(pollOutcome.message, 'info');
+        } else {
+          setErrorBanner({ message: pollOutcome.message });
+        }
         return;
       }
 
+      const data = pollOutcome.data;
       if (data.quota) {
         onQuotaUpdated(data.quota as ServerUserQuota);
       }
@@ -724,13 +929,136 @@ export function WorkbenchView({
       if (isMountedRef.current) {
         setGeneratingKind(null);
         setImageStageText('');
+        setImageJobProgress(null);
+        setCancellingJob(false);
+      }
+    }
+  };
+
+  const runSingleFrameRegeneration = async (frameIndex: number) => {
+    if (!session) {
+      onRequireLogin?.('登录后即可单张重绘成片。');
+      return;
+    }
+    if (!generatedImage || regeneratingFrameIndex !== null || isGenerating) return;
+    const currentItems =
+      generatedImage.images && generatedImage.images.length > 0
+        ? generatedImage.images
+        : [
+            {
+              imageUrl: generatedImage.imageUrl,
+              compiledPrompt: generatedImage.compiledPrompt,
+              overlayConfig: generatedImage.overlayConfig,
+              variationLabel: '第 1 张',
+            },
+          ];
+    const targetItem = currentItems[frameIndex];
+    if (!targetItem) return;
+
+    if (totalCredits < 1) {
+      setErrorBanner({ message: '当前可用积分不足（单张重绘需消耗 1 积分），请先充值或兑换。' });
+      return;
+    }
+
+    setRegeneratingFrameIndex(frameIndex);
+    setErrorBanner(null);
+    activeJobCancelledRef.current = false;
+
+    try {
+      const submitResp = await fetch('/api/images/jobs', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(true),
+        body: JSON.stringify({
+          draft: { ...draft, textMode: generatedImage.textMode ?? activeTextMode, batchCount: 1 },
+          modelId: selectedImageModel?.id,
+          format,
+          textMode: generatedImage.textMode ?? activeTextMode,
+          count: 1,
+          singleFrameOverride: {
+            compiledPrompt: targetItem.compiledPrompt,
+            sceneBeat: targetItem.sceneBeat,
+            variationLabel: targetItem.variationLabel || `第 ${frameIndex + 1} 张`,
+            characterSheet: generatedImage.characterSheet,
+            seed: generatedImage.seed,
+            inImageTexts: targetItem.inImageTexts,
+          },
+        }),
+      });
+      if (submitResp.status === 401) {
+        onRequireLogin?.('登录状态已失效，请重新登录后再单张重绘。');
+        return;
+      }
+      const submitData = (await submitResp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (submitData.quota) {
+        onQuotaUpdated(submitData.quota as ServerUserQuota);
+      }
+      if (!submitResp.ok || typeof submitData.jobId !== 'string') {
+        setErrorBanner({
+          message:
+            (typeof submitData.message === 'string' && submitData.message) ||
+            '单张重绘任务提交失败，请稍后重试。',
+        });
+        return;
+      }
+
+      const pollOutcome = await pollImageJobUntilDone(submitData.jobId, 120_000);
+      if (!pollOutcome.ok) {
+        if (pollOutcome.unauthorized) {
+          onRequireLogin?.('登录状态已失效，请重新登录后再单张重绘。');
+        } else {
+          setErrorBanner({ message: pollOutcome.message });
+        }
+        return;
+      }
+
+      const data = pollOutcome.data;
+      if (data.quota) {
+        onQuotaUpdated(data.quota as ServerUserQuota);
+      }
+      const freshImages = Array.isArray(data.images)
+        ? (data.images as GeneratedImageItem[])
+        : [];
+      const replacement = freshImages[0] ?? {
+        imageUrl: data.imageUrl as string,
+        compiledPrompt: targetItem.compiledPrompt,
+        overlayConfig: (data.overlayConfig as TypographyOverlayConfig | undefined) ?? targetItem.overlayConfig,
+        variationLabel: targetItem.variationLabel,
+        sceneBeat: targetItem.sceneBeat,
+        inImageTexts: targetItem.inImageTexts,
+      };
+
+      const nextImages = currentItems.map((item, idx) =>
+        idx === frameIndex
+          ? {
+              ...replacement,
+              variationLabel: targetItem.variationLabel || replacement.variationLabel,
+              sceneBeat: targetItem.sceneBeat || replacement.sceneBeat,
+            }
+          : item
+      );
+      const updatedArtifact: GeneratedImageArtifact = {
+        ...generatedImage,
+        imageUrl: nextImages[0]?.imageUrl ?? generatedImage.imageUrl,
+        images: nextImages,
+      };
+      setGeneratedImage(updatedArtifact);
+      onGeneratedImageChanged?.(updatedArtifact);
+      onNotify(
+        `已重绘「${targetItem.variationLabel || `第 ${frameIndex + 1} 张`}」，其余分镜保持不变`
+      );
+    } catch {
+      setErrorBanner({ message: '单张重绘网络异常，请稍后重试。' });
+    } finally {
+      if (isMountedRef.current) {
+        setRegeneratingFrameIndex(null);
       }
     }
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (availableImageModels.length > 0 && totalCredits >= resolvedCount) {
+    if (session && availableImageModels.length > 0 && totalCredits >= resolvedCount) {
       runImageGeneration();
       return;
     }
@@ -838,11 +1166,38 @@ export function WorkbenchView({
     setCopied(false);
   };
 
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to legacy execCommand fallback
+      }
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const copiedOk = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return Boolean(copiedOk);
+    } catch {
+      return false;
+    }
+  };
+
   const handleCopyPrompt = async (copyAll = false) => {
     const textToCopy = copyAll ? lastPrompt?.text : currentDisplayedPromptText;
     if (!textToCopy) return;
-    try {
-      await navigator.clipboard.writeText(textToCopy);
+    const ok = await copyTextToClipboard(textToCopy);
+    if (ok) {
       setCopied(true);
       onNotify(
         copyAll && activePromptItems.length > 1
@@ -850,7 +1205,7 @@ export function WorkbenchView({
           : '提示词已复制到剪贴板'
       );
       window.setTimeout(() => setCopied(false), 2200);
-    } catch {
+    } else {
       setErrorBanner({ message: '自动复制受限，请直接全选右侧文本框内容复制。' });
     }
   };
@@ -1276,9 +1631,17 @@ export function WorkbenchView({
                 <div
                   role="radiogroup"
                   aria-label="选择生成张数"
-                  className="grid grid-cols-5 gap-1.5"
+                  className={`grid gap-1.5 ${
+                    allowedCountOptions.length <= 2
+                      ? 'grid-cols-2'
+                      : allowedCountOptions.length === 3
+                      ? 'grid-cols-3'
+                      : allowedCountOptions.length === 4
+                      ? 'grid-cols-4'
+                      : 'grid-cols-5'
+                  }`}
                 >
-                  {GENERATION_COUNT_OPTIONS.map((opt) => {
+                  {allowedCountOptions.map((opt) => {
                     const active = activeBatchCount === opt.value;
                     return (
                       <button
@@ -1310,20 +1673,30 @@ export function WorkbenchView({
                     >
                       生图模型
                     </label>
-                    <div className="flex items-center gap-2">
-                      <span className="font-tabular text-[11px] font-semibold text-[var(--seal)]">
-                        剩余 {totalCredits} 积分
-                      </span>
-                      {onOpenRecharge && (
-                        <button
-                          type="button"
-                          onClick={onOpenRecharge}
-                          className="cursor-pointer whitespace-nowrap text-[11px] font-semibold text-[#1677FF] hover:underline underline-offset-2"
-                        >
-                          支付宝充值 ↗
-                        </button>
-                      )}
-                    </div>
+                    {session ? (
+                      <div className="flex items-center gap-2">
+                        <span className="font-tabular text-[11px] font-semibold text-[var(--seal)]">
+                          剩余 {totalCredits} 积分
+                        </span>
+                        {onOpenRecharge && (
+                          <button
+                            type="button"
+                            onClick={onOpenRecharge}
+                            className="cursor-pointer whitespace-nowrap text-[11px] font-semibold text-[#1677FF] hover:underline underline-offset-2"
+                          >
+                            支付宝充值 ↗
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onRequireLogin?.('登录后即可获赠新用户初始积分并使用站内生图。')}
+                        className="cursor-pointer whitespace-nowrap text-[11px] font-semibold text-[var(--seal)] hover:underline underline-offset-2"
+                      >
+                        登录领初始积分 ↗
+                      </button>
+                    )}
                   </div>
                   <select
                     id="workbench-image-model"
@@ -1341,10 +1714,16 @@ export function WorkbenchView({
               ) : (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-xs">
                   <span className="text-[var(--ink-soft)]">
-                    生图模型待配置（剩 <strong className="font-tabular">{totalCredits}</strong> 积分）
+                    {session ? (
+                      <>
+                        生图模型待配置（剩 <strong className="font-tabular">{totalCredits}</strong> 积分）
+                      </>
+                    ) : (
+                      '免登录可自由生成结构化提示词'
+                    )}
                   </span>
                   <div className="flex items-center gap-2">
-                    {onOpenRecharge && (
+                    {session && onOpenRecharge && (
                       <button
                         type="button"
                         onClick={onOpenRecharge}
@@ -1361,7 +1740,7 @@ export function WorkbenchView({
                       >
                         去配置 Key ↗
                       </button>
-                    ) : (
+                    ) : session ? (
                       <button
                         type="button"
                         onClick={onToggleWaitlist}
@@ -1379,6 +1758,14 @@ export function WorkbenchView({
                           </>
                         )}
                       </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onRequireLogin?.('登录后自动同步收藏画风、常用模板与创作记录。')}
+                        className="cursor-pointer whitespace-nowrap font-semibold text-[var(--seal)] hover:underline underline-offset-2"
+                      >
+                        登录 / 注册 ↗
+                      </button>
                     )}
                   </div>
                 </div>
@@ -1394,7 +1781,7 @@ export function WorkbenchView({
                 className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--seal)]/30 bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--seal)]"
               >
                 <p className="min-w-0 flex-1">{errorBanner.message}</p>
-                {onOpenRecharge && (errorBanner.message.includes('额度') || errorBanner.message.includes('积分')) && (
+                {session && onOpenRecharge && (errorBanner.message.includes('额度') || errorBanner.message.includes('积分')) && (
                   <button
                     type="button"
                     onClick={onOpenRecharge}
@@ -1437,7 +1824,9 @@ export function WorkbenchView({
                 type="button"
                 onClick={runImageGeneration}
                 disabled={
-                  isGenerating || availableImageModels.length === 0 || totalCredits < resolvedCount
+                  isGenerating ||
+                  availableImageModels.length === 0 ||
+                  (Boolean(session) && totalCredits < resolvedCount)
                 }
                 className="flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--seal)] px-3 py-2.5 text-xs font-semibold text-white transition-colors hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-55 sm:text-[13px]"
               >
@@ -1448,6 +1837,11 @@ export function WorkbenchView({
                   </>
                 ) : availableImageModels.length === 0 ? (
                   <span>生成图片（待配置）</span>
+                ) : !session ? (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>登录后生图</span>
+                  </>
                 ) : totalCredits < resolvedCount ? (
                   <span>额度不足（剩 {totalCredits} 次）</span>
                 ) : (
@@ -1547,23 +1941,100 @@ export function WorkbenchView({
               className="mt-4 flex flex-1 flex-col justify-between rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5"
             >
               <div className="space-y-4">
-                <div className="flex items-center gap-2 text-xs font-medium text-[var(--seal)]">
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  <span>
-                    {generatingKind === 'image'
-                      ? imageStageText ||
-                        `正在调用「${selectedImageModel?.label ?? '生图模型'}」绘制${
-                          resolvedCount > 1 ? ` ${resolvedCount} 张组图` : '作品'
-                        }…`
-                      : `正在为你融合场景构图、画风笔触与光影细节${
-                          resolvedCount > 1 ? `（共 ${resolvedCount} 张）` : ''
-                        }…`}
-                  </span>
-                </div>
-                {generatingKind === 'image' ? (
-                  <div className="animate-paper-breathe flex aspect-[4/3] w-full items-center justify-center rounded-[4px] border border-[var(--border)] bg-[#ebe6dc] px-4 text-center text-xs text-[var(--muted)]">
-                    {imageStageText || '正在融合当前画风 Skill 与版式留白绘制中…'}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-medium text-[var(--seal)]">
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                    <span>
+                      {generatingKind === 'image'
+                        ? imageStageText ||
+                          `正在调用「${selectedImageModel?.label ?? '生图模型'}」绘制${
+                            resolvedCount > 1 ? ` ${resolvedCount} 张组图` : '作品'
+                          }…`
+                        : `正在为你融合场景构图、画风笔触与光影细节${
+                            resolvedCount > 1 ? `（共 ${resolvedCount} 张）` : ''
+                          }…`}
+                    </span>
                   </div>
+                  {generatingKind === 'image' && imageJobProgress?.jobId && (
+                    <button
+                      type="button"
+                      onClick={handleCancelActiveJob}
+                      disabled={cancellingJob}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-soft)] transition-colors hover:border-[var(--seal)] hover:text-[var(--seal)] disabled:opacity-50"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                      <span>{cancellingJob ? '正在中止…' : '中止任务'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {generatingKind === 'image' ? (
+                  (() => {
+                    const total = Math.max(1, imageJobProgress?.totalCount ?? resolvedCount);
+                    const completed = imageJobProgress?.completedCount ?? 0;
+                    const stage = imageJobProgress?.stage ?? 'preparing';
+                    const percent =
+                      stage === 'preparing'
+                        ? 12
+                        : stage === 'director'
+                        ? 28
+                        : stage === 'downloading'
+                        ? Math.min(96, 40 + Math.round((completed / total) * 56))
+                        : Math.min(90, 42 + Math.round((completed / total) * 45));
+                    const steps = [
+                      { id: 'director', label: '1. 导演拆镜' },
+                      { id: 'generating', label: `2. 绘制成片 (${completed}/${total})` },
+                      { id: 'downloading', label: '3. 存图输出' },
+                    ];
+                    const activeStepIdx =
+                      stage === 'preparing' || stage === 'director'
+                        ? 0
+                        : stage === 'generating'
+                        ? 1
+                        : 2;
+                    return (
+                      <div className="space-y-3">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <div className="flex flex-wrap items-center gap-2 text-[var(--muted)]">
+                              {steps.map((st, idx) => (
+                                <span
+                                  key={st.id}
+                                  className={
+                                    idx === activeStepIdx
+                                      ? 'font-semibold text-[var(--seal)]'
+                                      : idx < activeStepIdx
+                                      ? 'text-[var(--ink)]'
+                                      : 'text-[var(--muted)]'
+                                  }
+                                >
+                                  {st.label}
+                                </span>
+                              ))}
+                            </div>
+                            <span className="font-tabular font-semibold text-[var(--ink)]">
+                              {percent}%
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#e6e0d4]">
+                            <div
+                              className="h-full rounded-full bg-[var(--seal)] transition-all duration-500 ease-out"
+                              style={{ width: `${percent}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="animate-paper-breathe flex aspect-[4/3] w-full flex-col items-center justify-center gap-2 rounded-[4px] border border-[var(--border)] bg-[#ebe6dc] px-4 text-center text-xs text-[var(--muted)]">
+                          <span>{imageStageText || '正在融合当前画风 Skill 与版式留白绘制中…'}</span>
+                          {total > 1 && (
+                            <span className="font-tabular text-[11px] text-[var(--ink-soft)]">
+                              已完成 {completed} / {total} 张
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()
                 ) : (
                   <>
                     <div className="space-y-2.5 pt-2">
@@ -1581,26 +2052,21 @@ export function WorkbenchView({
               </div>
               <p className="pt-4 text-xs text-[var(--muted)] sm:text-[11px]">
                 {generatingKind === 'image'
-                  ? '完成后将自动保存成片至「任务记录」，如调用异常将自动退回额度'
+                  ? '完成后将自动保存成片至「任务记录」，中止或异常将自动退回额度'
                   : '完成后将自动写入本轮版本对比记录'}
               </p>
             </div>
           ) : activeResultView === 'image' && generatedImage ? (
-            <ImageOverlayStudio
-              artifact={generatedImage}
-              resolvedCount={resolvedCount}
-              totalCredits={totalCredits}
-              isGenerating={isGenerating}
-              onSaveTemplate={handleOpenSaveCurrentTemplate}
-              onViewPrompt={() => {
-                if (lastPrompt) {
-                  setActiveResultView('prompt');
-                } else {
-                  runPromptGeneration(format);
-                }
-              }}
-              onRegenerate={runImageGeneration}
-            />
+            <div className="mt-4">
+              <ImageOverlayStudio
+                artifact={generatedImage}
+                topic={draft.topic}
+                onRegenerate={runImageGeneration}
+                onRegenerateSingleFrame={runSingleFrameRegeneration}
+                regeneratingFrameIndex={regeneratingFrameIndex}
+                regenerating={generatingKind === 'image'}
+              />
+            </div>
           ) : !lastPrompt ? (
             <div className="flex flex-1 flex-col justify-center py-6 sm:py-8">
               <div className="mx-auto max-w-lg text-center">

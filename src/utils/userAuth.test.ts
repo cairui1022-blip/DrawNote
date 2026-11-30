@@ -196,6 +196,31 @@ test('UserAuthManager OTP enforces cooldown, expiry, max attempts, and single-us
     nowMs: t0 + 20_000,
   });
   assert.equal(replay.ok, false);
+
+  // Clearing an undelivered OTP resets cooldown and invalidates the old code immediately
+  const created2 = mgr.createVerificationCode({
+    email: 'retry@example.com',
+    purpose: 'login',
+    nowMs: t0,
+  });
+  assert.equal(created2.ok, true);
+  if (!created2.ok) return;
+  mgr.clearVerificationCode({ email: 'retry@example.com', purpose: 'login' });
+
+  const oldVerify = mgr.verifyVerificationCode({
+    email: 'retry@example.com',
+    purpose: 'login',
+    code: created2.code,
+    nowMs: t0 + 2_000,
+  });
+  assert.equal(oldVerify.ok, false);
+
+  const immediateRetry = mgr.createVerificationCode({
+    email: 'retry@example.com',
+    purpose: 'login',
+    nowMs: t0 + 2_000,
+  });
+  assert.equal(immediateRetry.ok, true);
 });
 
 test('systemSettings disables guest login permanently, validates Alipay gateway, and masks secrets', () => {

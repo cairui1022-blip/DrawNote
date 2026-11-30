@@ -769,8 +769,8 @@ export function redeemCodeOnQuota(
   if (quota.redeemedCodes.includes(code)) {
     return { ok: false, message: '该兑换码已在本账号使用过，每个码限用一次。' };
   }
-  if (code !== 'HR-2026-DRAW' && !/^HR-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
-    return { ok: false, message: '兑换码格式无效，可试用活动演示码 HR-2026-DRAW。' };
+  if (code !== 'HR-2026-DRAW') {
+    return { ok: false, message: '兑换码无效或已失效，请核对后重试（活动演示码：HR-2026-DRAW）。' };
   }
 
   const creditsRedeem = quota.creditsRedeem + 5;

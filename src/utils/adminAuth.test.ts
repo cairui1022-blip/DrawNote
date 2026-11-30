@@ -101,3 +101,46 @@ test('ADMIN_PASSCODE env var always overrides claimed fallback hash', () => {
     }
   }
 });
+
+test('AdminAuthManager persists signing secret across restarts and revokes prior tokens on changePassword', () => {
+  const prevPass = process.env.ADMIN_PASSCODE;
+  const prevUser = process.env.ADMIN_USERNAME;
+  delete process.env.ADMIN_PASSCODE;
+  delete process.env.ADMIN_USERNAME;
+
+  try {
+    const storePath = makeTempStorePath();
+    const mgr1 = new AdminAuthManager(storePath);
+    const claimed = mgr1.claimInitialAdmin('chief_ops', 'InitialPass2026!');
+    assert.equal(claimed.ok, true);
+    if (!claimed.ok) return;
+
+    // Simulate server restart without envSigningSecret: previous token stays valid
+    const mgr2 = new AdminAuthManager(storePath);
+    assert.equal(mgr2.verifyToken(claimed.token)?.sub, 'chief_ops');
+
+    // Change password: old token must be invalidated immediately, new token remains valid
+    const changed = mgr2.changePassword('InitialPass2026!', 'RotatedPass2026!');
+    assert.equal(changed.ok, true);
+    if (!changed.ok) return;
+
+    assert.equal(mgr2.verifyToken(claimed.token), null);
+    assert.equal(mgr2.verifyToken(changed.token)?.sub, 'chief_ops');
+
+    // Survives another restart with updated tokenVersion enforced
+    const mgr3 = new AdminAuthManager(storePath);
+    assert.equal(mgr3.verifyToken(claimed.token), null);
+    assert.equal(mgr3.verifyToken(changed.token)?.sub, 'chief_ops');
+  } finally {
+    if (prevPass !== undefined) {
+      process.env.ADMIN_PASSCODE = prevPass;
+    } else {
+      delete process.env.ADMIN_PASSCODE;
+    }
+    if (prevUser !== undefined) {
+      process.env.ADMIN_USERNAME = prevUser;
+    } else {
+      delete process.env.ADMIN_USERNAME;
+    }
+  }
+});

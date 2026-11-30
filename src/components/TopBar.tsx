@@ -90,7 +90,7 @@ export function TopBar({ route, session, isAdmin, onNavigate, onOpenRecharge }: 
           </button>
           <button
             type="button"
-            onClick={() => onNavigate(session ? 'workbench' : 'login')}
+            onClick={() => onNavigate('workbench')}
             className={`shrink-0 cursor-pointer whitespace-nowrap pb-0.5 transition-colors hover:text-[var(--ink)] ${
               route === 'workbench'
                 ? 'border-b-[1.5px] border-[var(--seal)] font-semibold text-[var(--ink)]'
@@ -164,13 +164,21 @@ export function TopBar({ route, session, isAdmin, onNavigate, onOpenRecharge }: 
             >
               返回图鉴
             </button>
-          ) : (
+          ) : route === 'workbench' ? (
             <button
               type="button"
               onClick={() => onNavigate('login')}
               className="min-h-[36px] shrink-0 cursor-pointer whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-4 py-1.5 text-xs font-medium text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b] md:min-h-0 md:px-5 md:py-2 md:text-[13px]"
             >
-              开始创作
+              登录 / 注册
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onNavigate('workbench')}
+              className="min-h-[36px] shrink-0 cursor-pointer whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-4 py-1.5 text-xs font-medium text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b] md:min-h-0 md:px-5 md:py-2 md:text-[13px]"
+            >
+              进入画案
             </button>
           )}
         </div>
@@ -214,7 +222,7 @@ export function MobileBottomNav({
       label: '画案',
       active: route === 'workbench',
       icon: Palette,
-      onClick: () => onNavigate(session ? 'workbench' : 'login'),
+      onClick: () => onNavigate('workbench'),
     },
     {
       id: 'account',

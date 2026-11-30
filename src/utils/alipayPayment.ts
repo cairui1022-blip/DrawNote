@@ -77,17 +77,20 @@ export function formatFenToYuan(amountFen: number): string {
 }
 
 export function formatAlipayTimestamp(date = new Date()): string {
+  // Alipay OpenAPI strictly expects China Standard Time (GMT+8 / Asia/Shanghai)
+  const cst = new Date(date.getTime() + 8 * 60 * 60 * 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
-    date.getHours()
-  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return `${cst.getUTCFullYear()}-${pad(cst.getUTCMonth() + 1)}-${pad(cst.getUTCDate())} ${pad(
+    cst.getUTCHours()
+  )}:${pad(cst.getUTCMinutes())}:${pad(cst.getUTCSeconds())}`;
 }
 
 export function generateOrderNo(date = new Date()): string {
+  const cst = new Date(date.getTime() + 8 * 60 * 60 * 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
-  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}${pad(
-    date.getHours()
-  )}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  const stamp = `${cst.getUTCFullYear()}${pad(cst.getUTCMonth() + 1)}${pad(cst.getUTCDate())}${pad(
+    cst.getUTCHours()
+  )}${pad(cst.getUTCMinutes())}${pad(cst.getUTCSeconds())}`;
   const rand = crypto.randomBytes(4).toString('hex').toUpperCase();
   return `DN${stamp}${rand}`;
 }
@@ -141,15 +144,70 @@ export function validateOptionalHttpsUrl(raw: string, label: string): {
 }
 
 export function formatPemKey(rawKey: string, kind: 'PRIVATE' | 'PUBLIC'): string {
-  const trimmed = rawKey.trim().replace(/\\n/g, '\n');
-  if (trimmed.includes('-----BEGIN ')) {
-    return trimmed;
+  const normalized = rawKey.trim().replace(/\r\n/g, '\n').replace(/\\n/g, '\n');
+  const pemMatch = normalized.match(
+    /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/
+  );
+  if (pemMatch) {
+    const label = pemMatch[1].trim();
+    const cleanBody = pemMatch[2].replace(/\s+/g, '');
+    const lines = cleanBody.match(/.{1,64}/g) ?? [cleanBody];
+    return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----`;
   }
-  const cleanBody = trimmed.replace(/\s+/g, '');
+  const cleanBody = normalized.replace(/\s+/g, '');
   const lines = cleanBody.match(/.{1,64}/g) ?? [cleanBody];
   const header = kind === 'PRIVATE' ? '-----BEGIN PRIVATE KEY-----' : '-----BEGIN PUBLIC KEY-----';
   const footer = kind === 'PRIVATE' ? '-----END PRIVATE KEY-----' : '-----END PUBLIC KEY-----';
   return `${header}\n${lines.join('\n')}\n${footer}`;
+}
+
+/**
+ * Safely resolve the public site origin for Alipay `return_url` and auto-inferred `notify_url`.
+ * Prefers explicit `APP_URL`, and safely falls back to validated reverse-proxy / Host headers.
+ */
+export function resolvePublicAppOrigin(params: {
+  envAppUrl?: string;
+  forwardedProto?: string | string[];
+  forwardedHost?: string | string[];
+  host?: string | string[];
+  reqProtocol?: string;
+}): string {
+  const rawEnv = typeof params.envAppUrl === 'string' ? params.envAppUrl.trim() : '';
+  if (rawEnv) {
+    try {
+      const parsed = new URL(rawEnv);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed APP_URL and fall back to request headers
+    }
+  }
+
+  const pickFirstHeader = (value?: string | string[]): string => {
+    const raw = Array.isArray(value) ? value[0] : value;
+    if (typeof raw !== 'string') return '';
+    return raw.split(',')[0]?.trim() ?? '';
+  };
+
+  const rawHost = pickFirstHeader(params.forwardedHost) || pickFirstHeader(params.host);
+  if (!rawHost || rawHost.length > 255) return '';
+  // Strictly allow hostname[:port] or IPv4[:port] without path, credentials, or control chars
+  if (!/^[a-z0-9.-]+(?::\d{1,5})?$/i.test(rawHost) || rawHost.startsWith('.') || rawHost.includes('..')) {
+    return '';
+  }
+
+  const rawProto = (pickFirstHeader(params.forwardedProto) || params.reqProtocol || '')
+    .toLowerCase()
+    .replace(/:$/, '');
+  const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'https';
+
+  try {
+    const parsed = new URL(`${proto}://${rawHost}`);
+    return parsed.origin;
+  } catch {
+    return '';
+  }
 }
 
 /**

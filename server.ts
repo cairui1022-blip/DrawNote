@@ -6,6 +6,7 @@ import fs from 'fs';
 import nodemailer from 'nodemailer';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
 import {
   COLOR_PALETTES,
   LAYOUTS,
@@ -25,6 +26,7 @@ import {
   UserAuthManager,
   validateEmailAddress,
   validatePhoneNumber,
+  validateUserPassword,
   type StoredUserAccount,
   type VerificationPurpose,
 } from './src/utils/userAuth.ts';
@@ -45,6 +47,7 @@ import {
   buildAlipayTradeQueryUrl,
   CREDIT_PLANS,
   createPaymentOrderRecord,
+  resolvePublicAppOrigin,
   verifyAlipaySignatureRsa2,
 } from './src/utils/alipayPayment.ts';
 import {
@@ -83,6 +86,14 @@ import {
   type VisualDirectorPlan,
 } from './src/utils/visualDirector.ts';
 import { ImageJobStore, type ImageJobStage } from './src/utils/imageJobStore.ts';
+import { UserWorkspaceStore } from './src/utils/userWorkspaceStore.ts';
+import {
+  REFERRAL_INVITEE_BONUS_CREDITS,
+  REFERRAL_MAX_REWARDED_INVITEES,
+  REFERRAL_REWARD_CREDITS,
+  ReferralStore,
+  maskDisplayNameForInvite,
+} from './src/utils/referralStore.ts';
 import {
   adjustUserCreditsByAdmin,
   buildAdminUsersOverview,
@@ -102,6 +113,7 @@ import type {
   ImageModelUpsertInput,
   ImageProviderType,
   ImageTextMode,
+  InImageTextBinding,
   PaymentOrderRecord,
   PromptFormat,
   PurposeKind,
@@ -148,9 +160,11 @@ const ADMIN_AUTH_PATH = path.join(DATA_DIR, 'admin-auth.json');
 const IMAGE_MODELS_PATH = path.join(DATA_DIR, 'image-models.json');
 const USER_QUOTAS_PATH = path.join(DATA_DIR, 'user-quotas.json');
 const USER_ACCOUNTS_PATH = path.join(DATA_DIR, 'user-accounts.json');
+const USER_WORKSPACE_PATH = path.join(DATA_DIR, 'user-workspace.json');
 const SYSTEM_SETTINGS_PATH = path.join(DATA_DIR, 'system-settings.json');
 const REDEEM_CODES_PATH = path.join(DATA_DIR, 'redeem-codes.json');
 const PAYMENT_ORDERS_PATH = path.join(DATA_DIR, 'payment-orders.json');
+const REFERRALS_PATH = path.join(DATA_DIR, 'referrals.json');
 const GENERATED_IMAGES_DIR = path.join(DATA_DIR, 'generated-images');
 const BUILTIN_IDS = new Set(STYLES.map((s) => s.id));
 const VALID_STYLE_CATEGORIES = new Set<ConcreteStyleCategory>(VALID_CONCRETE_CATEGORIES);
@@ -192,10 +206,76 @@ function loadOverrides(): SkillOverridesStore {
   }
 }
 
+interface CachedJsonResponse {
+  etag: string;
+  jsonBuffer: Buffer;
+  gzipBuffer: Buffer;
+}
+
 let overridesStore: SkillOverridesStore = loadOverrides();
+let cachedSkillsResponse: CachedJsonResponse | null = null;
+let cachedOverridesResponse: CachedJsonResponse | null = null;
+
+function invalidateSkillsHttpCache(): void {
+  cachedSkillsResponse = null;
+  cachedOverridesResponse = null;
+}
+
+function buildCachedJsonResponse(payload: unknown): CachedJsonResponse {
+  const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf-8');
+  const etag = `W/"${crypto.createHash('sha1').update(jsonBuffer).digest('hex').slice(0, 16)}"`;
+  const gzipBuffer = zlib.gzipSync(jsonBuffer, { level: 6 });
+  return { etag, jsonBuffer, gzipBuffer };
+}
+
+function getCachedSkillsResponse(): CachedJsonResponse {
+  if (!cachedSkillsResponse) {
+    cachedSkillsResponse = buildCachedJsonResponse(summarizeSkills(getLiveSkills()));
+  }
+  return cachedSkillsResponse;
+}
+
+function getCachedOverridesResponse(): CachedJsonResponse {
+  if (!cachedOverridesResponse) {
+    cachedOverridesResponse = buildCachedJsonResponse({
+      patches: overridesStore.patches,
+      custom: overridesStore.custom,
+    });
+  }
+  return cachedOverridesResponse;
+}
+
+function sendCachedJsonResponse(
+  req: express.Request,
+  res: express.Response,
+  cached: CachedJsonResponse
+): void {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+  res.setHeader('ETag', cached.etag);
+  res.setHeader('Vary', 'Accept-Encoding');
+
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (typeof ifNoneMatch === 'string' && ifNoneMatch.trim() === cached.etag) {
+    res.status(304).end();
+    return;
+  }
+
+  const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
+  if (acceptEncoding.includes('gzip') && cached.jsonBuffer.length >= 1024) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', String(cached.gzipBuffer.length));
+    res.status(200).end(cached.gzipBuffer);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(cached.jsonBuffer.length));
+  res.status(200).end(cached.jsonBuffer);
+}
 
 function saveOverrides(next: SkillOverridesStore): void {
   overridesStore = next;
+  invalidateSkillsHttpCache();
   ensureDataDir();
   fs.writeFileSync(OVERRIDES_PATH, JSON.stringify(next, null, 2), 'utf-8');
 }
@@ -522,6 +602,7 @@ function getOrCreateUserQuota(
   const created: ServerUserQuota = {
     ...base,
     creditsGift: initialGift,
+    totalCredits: initialGift,
     creditLogs:
       initialGift > 0
         ? [
@@ -582,10 +663,67 @@ async function assertPublicEndpointSafe(rawUrl: string): Promise<string> {
   return check.normalizedUrl;
 }
 
-function persistGeneratedImageBuffer(buffer: Buffer, mimeType: string): string {
-  if (!fs.existsSync(GENERATED_IMAGES_DIR)) {
-    fs.mkdirSync(GENERATED_IMAGES_DIR, { recursive: true });
-  }
+const MAX_GENERATED_IMAGES_COUNT = 300;
+const MAX_GENERATED_IMAGES_BYTES = 400 * 1024 * 1024;
+let lastImagePruneAt = 0;
+let imagePruneInFlight = false;
+
+function scheduleGeneratedImagesPrune(): void {
+  const now = Date.now();
+  if (imagePruneInFlight || now - lastImagePruneAt < 60_000) return;
+  imagePruneInFlight = true;
+  lastImagePruneAt = now;
+  const resolvedBaseDir = path.resolve(GENERATED_IMAGES_DIR);
+
+  void (async () => {
+    try {
+      const entries = await fs.promises.readdir(resolvedBaseDir);
+      const candidates = entries.filter((name) => /^img_[a-zA-Z0-9_]+\.(png|jpg|webp)$/.test(name));
+      if (candidates.length === 0) return;
+
+      const stats = await Promise.all(
+        candidates.map(async (name) => {
+          const fullPath = path.resolve(resolvedBaseDir, name);
+          if (!fullPath.startsWith(resolvedBaseDir + path.sep)) return null;
+          try {
+            const st = await fs.promises.stat(fullPath);
+            return { fullPath, mtimeMs: st.mtimeMs, size: st.size };
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      const valid = stats
+        .filter((s): s is { fullPath: string; mtimeMs: number; size: number } => Boolean(s))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+      let totalBytes = valid.reduce((sum, item) => sum + item.size, 0);
+      let remainingCount = valid.length;
+
+      for (let i = valid.length - 1; i >= 0; i -= 1) {
+        if (remainingCount <= MAX_GENERATED_IMAGES_COUNT && totalBytes <= MAX_GENERATED_IMAGES_BYTES) {
+          break;
+        }
+        const victim = valid[i];
+        try {
+          await fs.promises.unlink(victim.fullPath);
+          totalBytes -= victim.size;
+          remainingCount -= 1;
+        } catch {
+          // Ignore already-removed file
+        }
+      }
+    } catch {
+      // Non-fatal background maintenance
+    } finally {
+      imagePruneInFlight = false;
+    }
+  })();
+}
+
+async function persistGeneratedImageBuffer(buffer: Buffer, mimeType: string): Promise<string> {
+  await fs.promises.mkdir(GENERATED_IMAGES_DIR, { recursive: true });
   const lowerMime = mimeType.toLowerCase();
   const ext = lowerMime.includes('jpeg') || lowerMime.includes('jpg')
     ? 'jpg'
@@ -593,16 +731,77 @@ function persistGeneratedImageBuffer(buffer: Buffer, mimeType: string): string {
     ? 'webp'
     : 'png';
   const filename = `img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-  fs.writeFileSync(path.join(GENERATED_IMAGES_DIR, filename), buffer);
+  await fs.promises.writeFile(path.join(GENERATED_IMAGES_DIR, filename), buffer);
+  scheduleGeneratedImagesPrune();
   return `/api/generated-images/${filename}`;
 }
 
-async function downloadSafeRemoteImage(remoteUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
-  const safeUrl = await assertPublicEndpointSafe(remoteUrl);
+function createLinkedAbortController(
+  parentSignal?: AbortSignal,
+  timeoutMs?: number
+): { signal: AbortSignal; cleanup: () => void; wasCancelledByParent: () => boolean } {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 35_000);
+  let cancelledByParent = false;
+
+  const onParentAbort = () => {
+    cancelledByParent = true;
+    controller.abort();
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      cancelledByParent = true;
+      controller.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  const timer =
+    typeof timeoutMs === 'number' && timeoutMs > 0
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+
+  return {
+    signal: controller.signal,
+    wasCancelledByParent: () => cancelledByParent || Boolean(parentSignal?.aborted),
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('JOB_CANCELLED'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('JOB_CANCELLED'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function downloadSafeRemoteImage(
+  remoteUrl: string,
+  parentSignal?: AbortSignal
+): Promise<{ buffer: Buffer; mimeType: string }> {
+  if (parentSignal?.aborted) {
+    throw new Error('JOB_CANCELLED');
+  }
+  const safeUrl = await assertPublicEndpointSafe(remoteUrl);
+  const linked = createLinkedAbortController(parentSignal, 35_000);
   try {
-    const resp = await fetch(safeUrl, { signal: controller.signal });
+    const resp = await fetch(safeUrl, { signal: linked.signal });
     if (!resp.ok) {
       throw new Error(`下载生成图片失败（HTTP ${resp.status}）`);
     }
@@ -616,12 +815,15 @@ async function downloadSafeRemoteImage(remoteUrl: string): Promise<{ buffer: Buf
     }
     return { buffer: Buffer.from(arrayBuf), mimeType: contentType };
   } catch (err) {
+    if (linked.wasCancelledByParent()) {
+      throw new Error('JOB_CANCELLED');
+    }
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('下载生成图片超时，请稍后重试。');
     }
     throw err;
   } finally {
-    clearTimeout(timeout);
+    linked.cleanup();
   }
 }
 
@@ -633,8 +835,13 @@ async function callUpstreamImageProvider(params: {
   negativePrompt?: string;
   seed?: number;
   promptExtend?: boolean;
+  abortSignal?: AbortSignal;
 }): Promise<{ buffer: Buffer; mimeType: string }> {
-  const { model, apiKey, prompt, ratio, negativePrompt, seed, promptExtend } = params;
+  const { model, apiKey, prompt, ratio, negativePrompt, seed, promptExtend, abortSignal } = params;
+
+  if (abortSignal?.aborted) {
+    throw new Error('JOB_CANCELLED');
+  }
 
   if (model.provider === 'gemini') {
     const { GoogleGenAI } = await import('@google/genai');
@@ -656,8 +863,14 @@ async function callUpstreamImageProvider(params: {
         contents: {
           parts: [{ text: finalPrompt }],
         },
-        config: geminiConfig,
+        config: {
+          ...geminiConfig,
+          abortSignal,
+        },
       });
+      if (abortSignal?.aborted) {
+        throw new Error('JOB_CANCELLED');
+      }
       const parts = response.candidates?.[0]?.content?.parts ?? [];
       for (const part of parts) {
         if (part.inlineData?.data) {
@@ -669,6 +882,9 @@ async function callUpstreamImageProvider(params: {
       }
       throw new Error('Gemini 生图模型未返回图像数据，请确认所选模型为支持生图的 Gemini 模型。');
     } catch (err) {
+      if (abortSignal?.aborted) {
+        throw new Error('JOB_CANCELLED');
+      }
       const rawMsg = err instanceof Error ? err.message : String(err);
       if (/PERMISSION_DENIED|API_KEY_INVALID|403|401/i.test(rawMsg)) {
         throw new Error('Gemini API Key 无效或权限不足，请在 Settings > Secrets 或后台模型配置中检查已开启计费的 Gemini Key。');
@@ -699,15 +915,14 @@ async function callUpstreamImageProvider(params: {
   });
 
   const safeEndpoint = await assertPublicEndpointSafe(spec.endpoint);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 75_000);
+  const linked = createLinkedAbortController(abortSignal, 75_000);
   let payload: unknown;
   try {
     const resp = await fetch(safeEndpoint, {
       method: 'POST',
       headers: spec.headers,
       body: JSON.stringify(spec.body),
-      signal: controller.signal,
+      signal: linked.signal,
     });
     const text = await resp.text();
     try {
@@ -722,12 +937,15 @@ async function callUpstreamImageProvider(params: {
       );
     }
   } catch (err) {
+    if (linked.wasCancelledByParent()) {
+      throw new Error('JOB_CANCELLED');
+    }
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error('生图上游接口响应超时（75s），请稍后重试或减少并发张数。');
     }
     throw err;
   } finally {
-    clearTimeout(timeout);
+    linked.cleanup();
   }
 
   let candidate = extractImageCandidateFromPayload(payload);
@@ -739,11 +957,23 @@ async function callUpstreamImageProvider(params: {
     );
     const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1500));
-      const pollResp = await fetch(pollUrl, {
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
-      const pollData = await pollResp.json();
+      await waitWithAbort(1500, abortSignal);
+      const pollLinked = createLinkedAbortController(abortSignal, 15_000);
+      let pollData: unknown;
+      try {
+        const pollResp = await fetch(pollUrl, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: pollLinked.signal,
+        });
+        pollData = await pollResp.json();
+      } catch (err) {
+        if (pollLinked.wasCancelledByParent()) {
+          throw new Error('JOB_CANCELLED');
+        }
+        throw err;
+      } finally {
+        pollLinked.cleanup();
+      }
       const polled = extractImageCandidateFromPayload(pollData);
       if (polled.url || polled.base64) {
         candidate = polled;
@@ -755,6 +985,10 @@ async function callUpstreamImageProvider(params: {
     }
   }
 
+  if (abortSignal?.aborted) {
+    throw new Error('JOB_CANCELLED');
+  }
+
   if (candidate.base64) {
     return {
       buffer: Buffer.from(candidate.base64, 'base64'),
@@ -762,7 +996,7 @@ async function callUpstreamImageProvider(params: {
     };
   }
   if (candidate.url) {
-    return downloadSafeRemoteImage(candidate.url);
+    return downloadSafeRemoteImage(candidate.url, abortSignal);
   }
   throw new Error(candidate.errorMessage || '生图服务未返回可用的图片结果。');
 }
@@ -776,8 +1010,11 @@ async function runVisualDirector(params: {
   style?: StyleItem;
   count: number;
   textMode: ImageTextMode;
+  abortSignal?: AbortSignal;
 }): Promise<VisualDirectorPlan | null> {
-  const { model, apiKey, draft, purpose, layout, style, count, textMode } = params;
+  const { model, apiKey, draft, purpose, layout, style, count, textMode, abortSignal } = params;
+  if (abortSignal?.aborted) return null;
+
   const includeInImageText = textMode !== 'no-text';
   const reserveWhitespaceHint = includeInImageText
     ? '图内大字标题模式：严格仅在画面大片干净留白处绘入 1 组 2~8 字大号清晰中文主标题（信息图可附 2~3 个 2~4 字关键词），其余所有剧情与细节全部转为纯视觉画面，严禁小号文字、编号清单或英文字母。'
@@ -799,8 +1036,7 @@ async function runVisualDirector(params: {
     const chatUrl = deriveDashScopeChatEndpoint(model.baseUrl);
     if (chatUrl) {
       attemptedQwenDirector = true;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8_000);
+      const linked = createLinkedAbortController(abortSignal, 8_000);
       try {
         const safeChatUrl = await assertPublicEndpointSafe(chatUrl);
         const resp = await fetch(safeChatUrl, {
@@ -819,7 +1055,7 @@ async function runVisualDirector(params: {
               { role: 'user', content: messages.user },
             ],
           }),
-          signal: controller.signal,
+          signal: linked.signal,
         });
         if (resp.ok) {
           const data = (await resp.json()) as {
@@ -834,10 +1070,12 @@ async function runVisualDirector(params: {
       } catch {
         // Silent fallback to deterministic compiler so image generation never stalls
       } finally {
-        clearTimeout(timeout);
+        linked.cleanup();
       }
     }
   }
+
+  if (abortSignal?.aborted) return null;
 
   // Path 2: Gemini Flash fallback if qwen-plus wasn't attempted and GEMINI_API_KEY is configured
   if (!attemptedQwenDirector && isAiConfigured()) {
@@ -852,6 +1090,7 @@ async function runVisualDirector(params: {
               systemInstruction: messages.system,
               responseMimeType: 'application/json',
               thinkingConfig: { thinkingLevel: clientBundle.ThinkingLevel.LOW },
+              abortSignal,
             },
           }),
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
@@ -1100,11 +1339,200 @@ async function startServer() {
 
   const adminAuth = new AdminAuthManager(ADMIN_AUTH_PATH, process.env.SESSION_SECRET);
   const userAuth = new UserAuthManager(USER_ACCOUNTS_PATH, process.env.SESSION_SECRET);
+  const userWorkspaceStore = new UserWorkspaceStore(USER_WORKSPACE_PATH);
+  const referralStore = new ReferralStore(REFERRALS_PATH);
+
+  const grantReferralCredits = (params: {
+    accountKey: string;
+    displayName?: string;
+    credits: number;
+    title: string;
+    detail: string;
+  }): ServerUserQuota => {
+    const current = getOrCreateUserQuota(params.accountKey, { displayName: params.displayName });
+    if (params.credits <= 0) return current;
+    const nowStr = formatServerTimestamp();
+    const nextGift = Math.max(0, current.creditsGift) + params.credits;
+    const nextTotal = nextGift + Math.max(0, current.creditsRedeem) + Math.max(0, current.creditsPaid);
+    const updated: ServerUserQuota = {
+      ...current,
+      creditsGift: nextGift,
+      totalCredits: nextTotal,
+      lastActiveAt: nowStr,
+      creditLogs: [
+        {
+          id: `log_ref_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          title: params.title,
+          detail: params.detail,
+          delta: `+${params.credits}`,
+          createdAt: nowStr,
+        },
+        ...(current.creditLogs || []),
+      ].slice(0, 60),
+    };
+    saveUserQuotas({
+      ...userQuotasStore,
+      [params.accountKey]: updated,
+    });
+    return updated;
+  };
+
+  const applyReferralOnRegistration = (
+    rawInviteCode: unknown,
+    newAccount: StoredUserAccount
+  ): {
+    quota: ServerUserQuota;
+    referralBonus: { credits: number; inviterName: string } | null;
+  } => {
+    let inviteeQuota = getOrCreateUserQuota(newAccount.accountKey, {
+      displayName: newAccount.displayName,
+      touchLogin: true,
+    });
+    // Ensure new user also has their own invite code ready
+    referralStore.getOrCreateCode(newAccount.accountKey);
+
+    if (typeof rawInviteCode !== 'string' || !rawInviteCode.trim()) {
+      return { quota: inviteeQuota, referralBonus: null };
+    }
+
+    const result = referralStore.recordReferralRegistration({
+      inviteCode: rawInviteCode,
+      inviteeAccountKey: newAccount.accountKey,
+      inviteeDisplayName: newAccount.displayName,
+      resolveInviter: (inviterKey) => {
+        const acc = userAuth.getAccount(inviterKey);
+        if (!acc) return null;
+        return { displayName: acc.displayName, disabled: acc.disabled };
+      },
+      now: formatServerTimestamp(),
+    });
+
+    if (!result.applied) {
+      return { quota: inviteeQuota, referralBonus: null };
+    }
+
+    const maskedInviter = maskDisplayNameForInvite(result.inviterDisplayName);
+    const maskedInvitee = maskDisplayNameForInvite(newAccount.displayName);
+
+    if (result.inviteeBonusCredits > 0) {
+      inviteeQuota = grantReferralCredits({
+        accountKey: newAccount.accountKey,
+        displayName: newAccount.displayName,
+        credits: result.inviteeBonusCredits,
+        title: '受邀注册奖励',
+        detail: `通过好友「${maskedInviter}」邀请链接注册，额外获赠 ${result.inviteeBonusCredits} 积分`,
+      });
+    }
+
+    if (result.inviterRewardCredits > 0) {
+      grantReferralCredits({
+        accountKey: result.inviterAccountKey,
+        displayName: result.inviterDisplayName,
+        credits: result.inviterRewardCredits,
+        title: '邀请好友注册奖励',
+        detail: `好友「${maskedInvitee}」通过你的专属邀请链接完成注册，奖励 ${result.inviterRewardCredits} 积分`,
+      });
+    }
+
+    return {
+      quota: inviteeQuota,
+      referralBonus:
+        result.inviteeBonusCredits > 0
+          ? { credits: result.inviteeBonusCredits, inviterName: maskedInviter }
+          : null,
+    };
+  };
+
+  const USER_SESSION_COOKIE = 'dn_user_session';
+  const USER_SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 
   const extractBearerToken = (req: express.Request): string => {
     const header = req.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) return '';
     return header.slice(7).trim();
+  };
+
+  const extractCookieValue = (req: express.Request, cookieName: string): string => {
+    const rawCookie = req.headers.cookie;
+    if (!rawCookie || typeof rawCookie !== 'string') return '';
+    const prefix = `${cookieName}=`;
+    for (const part of rawCookie.split(';')) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith(prefix)) {
+        try {
+          return decodeURIComponent(trimmed.slice(prefix.length));
+        } catch {
+          return trimmed.slice(prefix.length);
+        }
+      }
+    }
+    return '';
+  };
+
+  const isTrustedSameOriginRequest = (req: express.Request): boolean => {
+    const origin = req.headers.origin;
+    if (!origin || typeof origin !== 'string') {
+      return true;
+    }
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const directHost = String(req.headers.host || '').trim().toLowerCase();
+      return (
+        (Boolean(forwardedHost) && originHost === forwardedHost) ||
+        (Boolean(directHost) && originHost === directHost)
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const isHttpsOrProxiedHttps = (req: express.Request): boolean => {
+    if (req.secure) return true;
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+    return forwardedProto.includes('https');
+  };
+
+  const setUserSessionCookie = (req: express.Request, res: express.Response, token: string): void => {
+    const attrs = [
+      `${USER_SESSION_COOKIE}=${encodeURIComponent(token)}`,
+      'Path=/',
+      `Max-Age=${USER_SESSION_MAX_AGE_SECONDS}`,
+      'HttpOnly',
+    ];
+    if (isHttpsOrProxiedHttps(req)) {
+      attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      attrs.push('SameSite=Lax');
+    }
+    res.setHeader('Set-Cookie', attrs.join('; '));
+  };
+
+  const clearUserSessionCookie = (req: express.Request, res: express.Response): void => {
+    const attrs = [
+      `${USER_SESSION_COOKIE}=`,
+      'Path=/',
+      'Max-Age=0',
+      'HttpOnly',
+    ];
+    if (isHttpsOrProxiedHttps(req)) {
+      attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      attrs.push('SameSite=Lax');
+    }
+    res.setHeader('Set-Cookie', attrs.join('; '));
+  };
+
+  const extractUserToken = (req: express.Request): { token: string; viaCookie: boolean } => {
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      return { token: bearer, viaCookie: false };
+    }
+    const cookieToken = extractCookieValue(req, USER_SESSION_COOKIE);
+    return { token: cookieToken, viaCookie: Boolean(cookieToken) };
   };
 
   const requireAdminAuth: express.RequestHandler = (req, res, next) => {
@@ -1119,7 +1547,12 @@ async function startServer() {
   };
 
   const requireUserAuth: express.RequestHandler = (req, res, next) => {
-    const token = extractBearerToken(req);
+    const { token, viaCookie } = extractUserToken(req);
+    const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+    if (viaCookie && isMutating && !isTrustedSameOriginRequest(req)) {
+      res.status(403).json({ message: '跨站请求校验失败，请刷新页面后重试。' });
+      return;
+    }
     const verified = userAuth.verifyToken(token);
     if (!verified) {
       res.status(401).json({ message: '请先使用邮箱或手机号登录后再继续操作。' });
@@ -1270,14 +1703,23 @@ async function startServer() {
 
     const siteTitle = systemSettingsStore.siteName || '画语 DrawNote';
     const purposeLabel = safePurpose === 'register' ? '注册验证' : '登录验证';
-    const delivery = await sendTransactionalEmail(systemSettingsStore, {
-      to: otp.email,
-      subject: `[${otp.code}] ${siteTitle} 邮箱${purposeLabel}码`,
-      text: `您好，您的 ${siteTitle} 邮箱${purposeLabel}码为：${otp.code}，5 分钟内有效。如非本人操作请忽略此邮件。`,
-      html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 12px;font-size:18px;color:#1f1f1d;">${siteTitle} · 邮箱${purposeLabel}</h2><p style="font-size:14px;color:#555;line-height:1.6;">请使用下方 6 位数字验证码完成验证（5 分钟内有效）：</p><div style="margin:20px 0;padding:14px 18px;background:#f7f5ef;border-radius:6px;font-size:28px;font-weight:700;letter-spacing:6px;color:#1f1f1d;text-align:center;">${otp.code}</div><p style="font-size:12px;color:#888;">如非本人操作，请直接忽略此邮件。</p></div>`,
-    });
+    let delivery: Awaited<ReturnType<typeof sendTransactionalEmail>>;
+    try {
+      delivery = await sendTransactionalEmail(systemSettingsStore, {
+        to: otp.email,
+        subject: `[${otp.code}] ${siteTitle} 邮箱${purposeLabel}码`,
+        text: `您好，您的 ${siteTitle} 邮箱${purposeLabel}码为：${otp.code}，5 分钟内有效。如非本人操作请忽略此邮件。`,
+        html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 12px;font-size:18px;color:#1f1f1d;">${siteTitle} · 邮箱${purposeLabel}</h2><p style="font-size:14px;color:#555;line-height:1.6;">请使用下方 6 位数字验证码完成验证（5 分钟内有效）：</p><div style="margin:20px 0;padding:14px 18px;background:#f7f5ef;border-radius:6px;font-size:28px;font-weight:700;letter-spacing:6px;color:#1f1f1d;text-align:center;">${otp.code}</div><p style="font-size:12px;color:#888;">如非本人操作，请直接忽略此邮件。</p></div>`,
+      });
+    } catch (err) {
+      userAuth.clearVerificationCode({ email: otp.email, purpose: safePurpose });
+      const reason = err instanceof Error ? err.message : '邮件服务异常';
+      res.status(502).json({ message: `验证码发送失败：${reason}` });
+      return;
+    }
 
     if (!delivery.ok) {
+      userAuth.clearVerificationCode({ email: otp.email, purpose: safePurpose });
       res.status(502).json({ message: delivery.message });
       return;
     }
@@ -1297,6 +1739,7 @@ async function startServer() {
       password = '',
       displayName = '',
       verificationCode = '',
+      inviteCode = '',
     } = (req.body ?? {}) as {
       authType?: string;
       email?: string;
@@ -1304,6 +1747,7 @@ async function startServer() {
       password?: string;
       displayName?: string;
       verificationCode?: string;
+      inviteCode?: string;
     };
 
     const isPhoneFlow =
@@ -1325,10 +1769,8 @@ async function startServer() {
         res.status(reg.status).json({ message: reg.error });
         return;
       }
-      const quota = getOrCreateUserQuota(reg.account.accountKey, {
-        displayName: reg.account.displayName,
-        touchLogin: true,
-      });
+      const { quota, referralBonus } = applyReferralOnRegistration(inviteCode, reg.account);
+      setUserSessionCookie(req, res, reg.token);
       res.status(201).json({
         ok: true,
         token: reg.token,
@@ -1340,6 +1782,7 @@ async function startServer() {
           emailVerified: false,
         },
         quota,
+        referralBonus,
       });
       return;
     }
@@ -1347,6 +1790,23 @@ async function startServer() {
     const emailCheck = validateEmailAddress(email);
     if (!emailCheck.ok) {
       res.status(400).json({ message: emailCheck.error || '请输入有效的邮箱地址。' });
+      return;
+    }
+
+    // Pre-validate registration rules before consuming the single-use OTP
+    if (!systemSettingsStore.allowRegistration) {
+      res.status(403).json({ message: '当前站点暂未开放新用户注册，请联系管理员。' });
+      return;
+    }
+    const rawPassword = typeof password === 'string' ? password : '';
+    const pwCheck = validateUserPassword(rawPassword);
+    if (!pwCheck.ok) {
+      res.status(400).json({ message: pwCheck.error || '密码不符合要求。' });
+      return;
+    }
+    const existingEmailAccount = userAuth.getAccount(`email:${emailCheck.normalized}`);
+    if (existingEmailAccount && existingEmailAccount.passwordHash) {
+      res.status(409).json({ message: '该邮箱已完成注册，请直接切换到「邮箱登录」输入密码。' });
       return;
     }
 
@@ -1368,7 +1828,7 @@ async function startServer() {
 
     const reg = userAuth.registerEmailUser({
       email: emailCheck.normalized,
-      password: typeof password === 'string' ? password : '',
+      password: rawPassword,
       displayName: typeof displayName === 'string' ? displayName : '',
       emailVerified,
       allowRegistration: systemSettingsStore.allowRegistration,
@@ -1378,11 +1838,9 @@ async function startServer() {
       return;
     }
 
-    const quota = getOrCreateUserQuota(reg.account.accountKey, {
-      displayName: reg.account.displayName,
-      touchLogin: true,
-    });
+    const { quota, referralBonus } = applyReferralOnRegistration(inviteCode, reg.account);
 
+    setUserSessionCookie(req, res, reg.token);
     res.status(201).json({
       ok: true,
       token: reg.token,
@@ -1394,6 +1852,7 @@ async function startServer() {
         emailVerified: reg.account.emailVerified,
       },
       quota,
+      referralBonus,
     });
   });
 
@@ -1433,6 +1892,7 @@ async function startServer() {
       touchLogin: true,
     });
 
+    setUserSessionCookie(req, res, result.token);
     res.json({
       ok: true,
       token: result.token,
@@ -1455,10 +1915,11 @@ async function startServer() {
   });
 
   app.get('/api/auth/me', (req, res) => {
-    const token = extractBearerToken(req);
+    res.setHeader('Cache-Control', 'no-store');
+    const { token } = extractUserToken(req);
     const verified = userAuth.verifyToken(token);
     if (!verified) {
-      res.status(401).json({ authenticated: false });
+      res.status(200).json({ authenticated: false });
       return;
     }
     const quota = getOrCreateUserQuota(verified.account.accountKey, {
@@ -1466,6 +1927,7 @@ async function startServer() {
     });
     res.json({
       authenticated: true,
+      token,
       user: {
         accountKey: verified.account.accountKey,
         email: verified.account.email,
@@ -1479,15 +1941,24 @@ async function startServer() {
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const token = extractBearerToken(req);
+    const { token, viaCookie } = extractUserToken(req);
+    if (viaCookie && !isTrustedSameOriginRequest(req)) {
+      res.status(403).json({ message: '跨站请求校验失败。' });
+      return;
+    }
     if (token) {
       userAuth.revokeToken(token);
     }
+    clearUserSessionCookie(req, res);
     res.json({ ok: true });
   });
 
   app.post('/api/auth/change-password', (req, res) => {
-    const token = extractBearerToken(req);
+    const { token, viaCookie } = extractUserToken(req);
+    if (viaCookie && !isTrustedSameOriginRequest(req)) {
+      res.status(403).json({ message: '跨站请求校验失败，请刷新页面后重试。' });
+      return;
+    }
     const verified = userAuth.verifyToken(token);
     if (!verified) {
       res.status(401).json({ message: '请先使用邮箱或手机号登录后再修改密码。' });
@@ -1506,10 +1977,68 @@ async function startServer() {
       res.status(result.status).json({ message: result.error });
       return;
     }
+    setUserSessionCookie(req, res, result.token);
     res.json({
       ok: true,
       token: result.token,
       message: '登录密码已更新。',
+    });
+  });
+
+  // --- Cloud Sync for Authenticated User Workspace (Favorites, Recent, Templates, History) ---
+  app.get('/api/user/workspace', requireUserAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const userAccount = res.locals.userAccount as StoredUserAccount;
+    const workspace = userWorkspaceStore.getWorkspace(userAccount.accountKey);
+    res.json({
+      ok: true,
+      workspace,
+    });
+  });
+
+  app.put('/api/user/workspace', requireUserAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const userAccount = res.locals.userAccount as StoredUserAccount;
+    const saved = userWorkspaceStore.saveWorkspace(userAccount.accountKey, req.body ?? {});
+    res.json({
+      ok: true,
+      workspace: saved,
+    });
+  });
+
+  // --- Referral / Invite Program (+5 credits per invitee, max 5 rewarded invitees, +5 invitee bonus) ---
+  app.get('/api/referrals/me', requireUserAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const userAccount = res.locals.userAccount as StoredUserAccount;
+    const summary = referralStore.getSummaryForUser(userAccount.accountKey);
+    res.json({
+      ok: true,
+      summary,
+    });
+  });
+
+  app.get('/api/referrals/resolve', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
+    const resolved = referralStore.resolveCode(rawCode);
+    if (!resolved) {
+      res.json({ ok: true, valid: false });
+      return;
+    }
+    const inviterAccount = userAuth.getAccount(resolved.inviterAccountKey);
+    if (!inviterAccount || inviterAccount.disabled) {
+      res.json({ ok: true, valid: false });
+      return;
+    }
+    res.json({
+      ok: true,
+      valid: true,
+      inviteCode: resolved.inviteCode,
+      inviterName: maskDisplayNameForInvite(inviterAccount.displayName),
+      rewardPerInvite: REFERRAL_REWARD_CREDITS,
+      inviteeBonus: REFERRAL_INVITEE_BONUS_CREDITS,
+      maxRewardedInvitees: REFERRAL_MAX_REWARDED_INVITEES,
+      inviterHasSlots: referralStore.hasRemainingRewardSlots(resolved.inviterAccountKey),
     });
   });
 
@@ -1573,10 +2102,16 @@ async function startServer() {
 
   app.post('/api/payments/orders', requireUserAuth, (req, res) => {
     const account = res.locals.userAccount as StoredUserAccount;
-    const { planId = '', isMobile = false } = (req.body ?? {}) as {
+    const {
+      planId = '',
+      isMobile = false,
+      channel,
+    } = (req.body ?? {}) as {
       planId?: string;
       isMobile?: boolean;
+      channel?: 'wap' | 'pc';
     };
+    const resolvedMobile = channel === 'wap' || (channel !== 'pc' && Boolean(isMobile));
     const alipay = resolveEffectiveAlipayConfig(systemSettingsStore, process.env);
     const created = createPaymentOrderRecord({
       accountKey: account.accountKey,
@@ -1591,10 +2126,13 @@ async function startServer() {
 
     let payUrl: string | undefined;
     if ((alipay.mode === 'live' || alipay.mode === 'sandbox') && alipay.configured) {
-      const appOrigin =
-        process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL)
-          ? process.env.APP_URL.replace(/\/+$/, '')
-          : '';
+      const appOrigin = resolvePublicAppOrigin({
+        envAppUrl: process.env.APP_URL,
+        forwardedProto: req.headers['x-forwarded-proto'],
+        forwardedHost: req.headers['x-forwarded-host'],
+        host: req.headers.host,
+        reqProtocol: req.protocol,
+      });
       const notifyUrl =
         alipay.notifyUrl || (appOrigin ? `${appOrigin}/api/payments/alipay/notify` : undefined);
       const returnUrl = appOrigin
@@ -1608,7 +2146,7 @@ async function startServer() {
           notifyUrl,
           returnUrl,
           order: created.order,
-          isMobile: Boolean(isMobile),
+          isMobile: resolvedMobile,
         });
       } catch {
         res.status(500).json({
@@ -1808,7 +2346,9 @@ async function startServer() {
         totalOrders: paymentOrdersStore.length,
         paidOrders: paidOrders.length,
         totalRevenueFen,
+        totalRevenueYuan: (totalRevenueFen / 100).toFixed(2),
         totalCreditsSold,
+        totalCreditsIssued: totalCreditsSold,
       },
     });
   });
@@ -2162,13 +2702,17 @@ async function startServer() {
   app.post('/api/admin/users/:accountKey/credits', requireAdminAuth, (req, res) => {
     const rawParam = typeof req.params.accountKey === 'string' ? req.params.accountKey : '';
     const accountKey = sanitizeAdminAccountKey(rawParam);
-    if (!accountKey || !userQuotasStore[accountKey]) {
+    const registeredAccount = accountKey ? userAuth.getAccount(accountKey) : null;
+    if (!accountKey || (!userQuotasStore[accountKey] && !registeredAccount)) {
       res.status(404).json({ message: '未找到对应的登录用户记录。' });
       return;
     }
+    const currentQuota = getOrCreateUserQuota(accountKey, {
+      displayName: registeredAccount?.displayName,
+    });
     const body = req.body as { deltaCredits?: number; reason?: string };
     const result = adjustUserCreditsByAdmin({
-      quota: userQuotasStore[accountKey],
+      quota: currentQuota,
       deltaCredits: Number(body.deltaCredits),
       reason: typeof body.reason === 'string' ? body.reason : '',
       adminUsername: typeof res.locals.adminUsername === 'string' ? res.locals.adminUsername : 'admin',
@@ -2314,34 +2858,27 @@ async function startServer() {
     res.json({ ok: true, codes: nextList });
   });
 
-  // --- Server-Side User Image Quota (Configurable Free Credits per User) ---
-  app.get('/api/quota', (req, res) => {
-    const accountKey = sanitizeAccountKey(req.query.accountKey);
-    if (!accountKey) {
-      res.status(400).json({ message: '无效的用户账户标识。' });
-      return;
-    }
+  // --- Server-Side User Image Quota (Authenticated; Configurable Free Credits per User) ---
+  app.get('/api/quota', requireUserAuth, (req, res) => {
+    const userAccount = res.locals.userAccount as StoredUserAccount;
+    const accountKey = userAccount.accountKey;
     if (userAuth.isAccountDisabled(accountKey)) {
       res.status(403).json({ code: 'ACCOUNT_DISABLED', message: '该账号已被管理员停用。' });
       return;
     }
-    const displayName =
-      typeof req.query.displayName === 'string' ? req.query.displayName : undefined;
     const touchLogin = req.query.touch === 'login' || req.query.touch === '1';
-    const quota = getOrCreateUserQuota(accountKey, { displayName, touchLogin });
+    const quota = getOrCreateUserQuota(accountKey, {
+      displayName: userAccount.displayName,
+      touchLogin,
+    });
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ quota });
   });
 
-  app.post('/api/quota/redeem', (req, res) => {
-    const { accountKey: rawKey, code = '' } = req.body as {
-      accountKey?: string;
-      code?: string;
-    };
-    const accountKey = sanitizeAccountKey(rawKey);
-    if (!accountKey) {
-      res.status(400).json({ ok: false, message: '请先登录有效账号。' });
-      return;
-    }
+  app.post('/api/quota/redeem', requireUserAuth, (req, res) => {
+    const userAccount = res.locals.userAccount as StoredUserAccount;
+    const accountKey = userAccount.accountKey;
+    const { code = '' } = (req.body ?? {}) as { code?: string };
     if (userAuth.isAccountDisabled(accountKey)) {
       res.status(403).json({ ok: false, message: '该账号已被管理员停用，无法使用兑换码。' });
       return;
@@ -2400,8 +2937,9 @@ async function startServer() {
       res.status(400).end();
       return;
     }
-    const fullPath = path.join(GENERATED_IMAGES_DIR, filename);
-    if (!fs.existsSync(fullPath)) {
+    const resolvedBase = path.resolve(GENERATED_IMAGES_DIR);
+    const fullPath = path.resolve(resolvedBase, filename);
+    if (!fullPath.startsWith(resolvedBase + path.sep) || !fs.existsSync(fullPath)) {
       res.status(404).end();
       return;
     }
@@ -2409,9 +2947,13 @@ async function startServer() {
     res.sendFile(fullPath);
   });
 
-  // --- Skill Management Backend API (Public read; Admin-only mutations) ---
-  app.get('/api/skills', (_req, res) => {
-    res.json(summarizeSkills(getLiveSkills()));
+  // --- Skill Management Backend API (Public cached/gzipped read; Admin-only mutations) ---
+  app.get('/api/skills/overrides', (req, res) => {
+    sendCachedJsonResponse(req, res, getCachedOverridesResponse());
+  });
+
+  app.get('/api/skills', (req, res) => {
+    sendCachedJsonResponse(req, res, getCachedSkillsResponse());
   });
 
   app.post('/api/skills', requireAdminAuth, (req, res) => {
@@ -2715,13 +3257,11 @@ async function startServer() {
         format = 'cn_natural',
         mode = 'structured',
         count: rawCount,
-        accountKey: rawAccountKey,
       } = req.body as {
         draft?: CreationDraft;
         format?: PromptFormat;
         mode?: 'ai' | 'structured';
         count?: GenerationCountOption;
-        accountKey?: string;
       };
 
       if (!draft || !draft.topic || !draft.topic.trim()) {
@@ -2729,11 +3269,16 @@ async function startServer() {
         return;
       }
 
-      const trackedAccountKey = sanitizeAccountKey(rawAccountKey);
+      const { token: promptToken } = extractUserToken(req);
+      const verifiedPromptUser = promptToken ? userAuth.verifyToken(promptToken) : null;
+      const trackedAccountKey = verifiedPromptUser?.account.accountKey ?? '';
       const safeFormat: PromptFormat =
         format === 'en_mj' || format === 'safe_style' ? format : 'cn_natural';
       const liveSkills = getLiveSkills();
-      const resolvedCount = resolveGenerationCount(rawCount ?? draft.batchCount);
+      const resolvedCount = Math.min(
+        resolveGenerationCount(rawCount ?? draft.batchCount),
+        systemSettingsStore.maxBatchCount
+      );
 
       if (mode === 'structured') {
         const promptItems = buildMultiPromptSeries(draft, safeFormat, resolvedCount, liveSkills);
@@ -2834,6 +3379,9 @@ async function startServer() {
         return;
       }
 
+      if (trackedAccountKey) {
+        recordUserPromptUsage(trackedAccountKey);
+      }
       res.json({ prompt: polished, usedAi: true, format: safeFormat });
     } catch (err) {
       const message = err instanceof Error ? err.message : '提示词生成失败，请稍后重试。';
@@ -2845,6 +3393,15 @@ async function startServer() {
   });
 
   const imageJobStore = new ImageJobStore();
+
+  type SingleFrameOverride = {
+    compiledPrompt?: string;
+    sceneBeat?: string;
+    variationLabel?: string;
+    characterSheet?: string;
+    seed?: number;
+    inImageTexts?: InImageTextBinding[];
+  };
 
   type PreparedImageTask = {
     accountKey: string;
@@ -2861,6 +3418,7 @@ async function startServer() {
     ratio: string;
     reservedSources: CreditBucketSource[];
     reservedQuota: ServerUserQuota;
+    singleFrameOverride?: SingleFrameOverride;
   };
 
   function prepareAndReserveImageTask(body: {
@@ -2870,6 +3428,7 @@ async function startServer() {
     format?: PromptFormat;
     textMode?: ImageTextMode;
     count?: GenerationCountOption;
+    singleFrameOverride?: SingleFrameOverride;
   }):
     | { ok: true; task: PreparedImageTask }
     | { ok: false; status: number; payload: Record<string, unknown> } {
@@ -2880,6 +3439,7 @@ async function startServer() {
       format = 'cn_natural',
       textMode: rawTextMode,
       count: rawCount,
+      singleFrameOverride: rawSingleFrameOverride,
     } = body;
 
     const accountKey = sanitizeAccountKey(rawKey);
@@ -2953,10 +3513,61 @@ async function startServer() {
         : undefined,
       safeKind
     );
-    const resolvedCount = Math.min(
-      resolveGenerationCount(rawCount ?? draft.batchCount),
-      systemSettingsStore.maxBatchCount
-    );
+    const singleFrameOverride: SingleFrameOverride | undefined =
+      rawSingleFrameOverride &&
+      typeof rawSingleFrameOverride === 'object' &&
+      (typeof rawSingleFrameOverride.compiledPrompt === 'string' ||
+        typeof rawSingleFrameOverride.sceneBeat === 'string')
+        ? {
+            compiledPrompt:
+              typeof rawSingleFrameOverride.compiledPrompt === 'string'
+                ? rawSingleFrameOverride.compiledPrompt.trim().slice(0, 3500) || undefined
+                : undefined,
+            sceneBeat:
+              typeof rawSingleFrameOverride.sceneBeat === 'string'
+                ? rawSingleFrameOverride.sceneBeat.trim().slice(0, 800) || undefined
+                : undefined,
+            variationLabel:
+              typeof rawSingleFrameOverride.variationLabel === 'string'
+                ? rawSingleFrameOverride.variationLabel.trim().slice(0, 60) || undefined
+                : undefined,
+            characterSheet:
+              typeof rawSingleFrameOverride.characterSheet === 'string'
+                ? rawSingleFrameOverride.characterSheet.trim().slice(0, 500) || undefined
+                : undefined,
+            seed:
+              typeof rawSingleFrameOverride.seed === 'number' &&
+              Number.isFinite(rawSingleFrameOverride.seed)
+                ? Math.max(1, Math.floor(rawSingleFrameOverride.seed))
+                : undefined,
+            inImageTexts: Array.isArray(rawSingleFrameOverride.inImageTexts)
+              ? rawSingleFrameOverride.inImageTexts
+                  .filter(
+                    (x): x is InImageTextBinding =>
+                      Boolean(x && typeof x === 'object' && typeof x.text === 'string' && x.text.trim())
+                  )
+                  .map((x) => ({
+                    text: x.text.trim().slice(0, 120),
+                    placement:
+                      typeof x.placement === 'string' && x.placement.trim()
+                        ? x.placement.trim().slice(0, 80)
+                        : '画面视觉焦点区',
+                    styleHint:
+                      typeof x.styleHint === 'string' && x.styleHint.trim()
+                        ? x.styleHint.trim().slice(0, 80)
+                        : undefined,
+                  }))
+                  .slice(0, 6)
+              : undefined,
+          }
+        : undefined;
+
+    const resolvedCount = singleFrameOverride
+      ? 1
+      : Math.min(
+          resolveGenerationCount(rawCount ?? draft.batchCount),
+          systemSettingsStore.maxBatchCount
+        );
 
     const normalizedDraft: CreationDraft = {
       kind: safeKind,
@@ -2977,7 +3588,7 @@ async function startServer() {
         : [],
       ratio: typeof draft.ratio === 'string' ? draft.ratio : '3:4',
       textMode: safeTextMode,
-      batchCount: rawCount ?? draft.batchCount,
+      batchCount: singleFrameOverride ? 1 : (rawCount ?? draft.batchCount),
     };
     const selectedStyle = normalizedDraft.styleId
       ? liveSkills.find((s) => s.id === normalizedDraft.styleId) ?? null
@@ -2992,7 +3603,13 @@ async function startServer() {
 
     // Reserve N credits synchronously BEFORE starting async work
     const currentQuota = getOrCreateUserQuota(accountKey);
-    const reservation = reserveCredits(currentQuota, resolvedCount, selectedModel.label);
+    const reservation = reserveCredits(
+      currentQuota,
+      resolvedCount,
+      singleFrameOverride
+        ? `${selectedModel.label}（单张重绘）`
+        : selectedModel.label
+    );
     if (!reservation.ok) {
       return {
         ok: false,
@@ -3026,18 +3643,26 @@ async function startServer() {
         ratio,
         reservedSources: reservation.sources,
         reservedQuota: reservation.nextQuota,
+        singleFrameOverride,
       },
     };
   }
 
+  const activeJobAbortControllers = new Map<string, AbortController>();
+
   async function executePreparedImageTask(
     task: PreparedImageTask,
     onProgress?: (
-      stage: Exclude<ImageJobStage, 'completed' | 'failed'>,
+      stage: Exclude<ImageJobStage, 'completed' | 'failed' | 'cancelled'>,
       stageText: string,
       completedCount?: number
-    ) => void
-  ): Promise<{ ok: true; payload: Record<string, unknown>; quota: ServerUserQuota } | { ok: false; message: string; quota: ServerUserQuota; refunded: boolean }> {
+    ) => void,
+    shouldCancel?: () => boolean,
+    abortSignal?: AbortSignal
+  ): Promise<
+    | { ok: true; payload: Record<string, unknown>; quota: ServerUserQuota }
+    | { ok: false; message: string; quota: ServerUserQuota; refunded: boolean; cancelled?: boolean }
+  > {
     const {
       accountKey,
       selectedModel,
@@ -3052,25 +3677,67 @@ async function startServer() {
       purpose,
       ratio,
       reservedSources,
-      reservedQuota,
+      singleFrameOverride,
     } = task;
 
-    try {
-      onProgress?.('director', '正在解析主题并规划分镜与版式构图…', 0);
-      const directorPlan = await runVisualDirector({
-        model: selectedModel,
-        apiKey: effectiveKey,
-        draft: normalizedDraft,
-        purpose,
-        layout: selectedLayout,
-        style: selectedStyle ?? undefined,
-        count: resolvedCount,
-        textMode: safeTextMode,
+    const isCancelled = () => Boolean(abortSignal?.aborted || shouldCancel?.());
+
+    const refundOnCancel = (): {
+      ok: false;
+      message: string;
+      quota: ServerUserQuota;
+      refunded: boolean;
+      cancelled: true;
+    } => {
+      const latest = getOrCreateUserQuota(accountKey);
+      const refunded = refundCredits(latest, reservedSources, '手动中止生图任务，已自动退回额度');
+      saveUserQuotas({
+        ...userQuotasStore,
+        [accountKey]: refunded,
       });
+      return {
+        ok: false,
+        message: `任务已中止，已自动退回 ${reservedSources.length} 次额度。`,
+        quota: refunded,
+        refunded: true,
+        cancelled: true,
+      };
+    };
+
+    try {
+      if (isCancelled()) {
+        return refundOnCancel();
+      }
+
+      let directorPlan: VisualDirectorPlan | null = null;
+      if (!singleFrameOverride) {
+        onProgress?.('director', '正在解析主题并规划分镜与版式构图…', 0);
+        directorPlan = await runVisualDirector({
+          model: selectedModel,
+          apiKey: effectiveKey,
+          draft: normalizedDraft,
+          purpose,
+          layout: selectedLayout,
+          style: selectedStyle ?? undefined,
+          count: resolvedCount,
+          textMode: safeTextMode,
+          abortSignal,
+        });
+      }
+
+      if (isCancelled()) {
+        return refundOnCancel();
+      }
 
       const resolvedCharacterSheet =
-        directorPlan?.characterSheet || normalizedDraft.characterAnchor || undefined;
-      const batchSeed = generateBatchSeed();
+        singleFrameOverride?.characterSheet ||
+        directorPlan?.characterSheet ||
+        normalizedDraft.characterAnchor ||
+        undefined;
+      // For single-frame regeneration, nudge seed slightly so the frame produces a fresh variation while keeping characterSheet & prompt anchored
+      const batchSeed = singleFrameOverride?.seed
+        ? ((singleFrameOverride.seed + Math.floor(Math.random() * 97) + 1) % 2147483640) || generateBatchSeed()
+        : generateBatchSeed();
 
       const promptItems = buildMultiPromptSeries(
         normalizedDraft,
@@ -3083,30 +3750,58 @@ async function startServer() {
           ? promptItems.map((item) => `【${item.label}】\n${item.text}`).join('\n\n---\n\n')
           : promptItems[0]?.text ?? buildStructuredPrompt(normalizedDraft, safeFormat, liveSkills);
 
-      const compiledSpecs = Array.from({ length: resolvedCount }, (_, idx) => {
-        const directedFrame = directorPlan?.frames[idx];
-        return buildImageGenerationSpec({
-          draft: normalizedDraft,
-          textMode: safeTextMode,
-          stylesOverride: liveSkills,
-          layoutsOverride: LAYOUTS,
-          provider: selectedModel.provider,
-          variationIndex: idx,
-          totalCount: resolvedCount,
-          characterSheet: resolvedCharacterSheet,
-          directedSceneDescription: directedFrame?.sceneDescription,
-          directedCameraComposition: directedFrame?.cameraAndComposition,
-          directedVisualMood: directorPlan?.visualMood,
-          directedFrameLabel: directedFrame?.label,
-          directedTextBindings:
-            safeTextMode === 'ai-title' ? directedFrame?.inImageTexts : undefined,
-          allowPromptExtend: false,
-        });
-      });
+      const compiledSpecs = singleFrameOverride
+        ? (() => {
+            const baseSpec = buildImageGenerationSpec({
+              draft: normalizedDraft,
+              textMode: safeTextMode,
+              stylesOverride: liveSkills,
+              layoutsOverride: LAYOUTS,
+              provider: selectedModel.provider,
+              variationIndex: 0,
+              totalCount: 1,
+              characterSheet: resolvedCharacterSheet,
+              directedSceneDescription: singleFrameOverride.sceneBeat,
+              directedFrameLabel: singleFrameOverride.variationLabel,
+              directedTextBindings:
+                safeTextMode === 'ai-title' ? singleFrameOverride.inImageTexts : undefined,
+              allowPromptExtend: false,
+            });
+            return [
+              {
+                ...baseSpec,
+                compiledPrompt: singleFrameOverride.compiledPrompt || baseSpec.compiledPrompt,
+                variationLabel: singleFrameOverride.variationLabel || baseSpec.variationLabel,
+                inImageTexts: singleFrameOverride.inImageTexts ?? baseSpec.inImageTexts,
+              },
+            ];
+          })()
+        : Array.from({ length: resolvedCount }, (_, idx) => {
+            const directedFrame = directorPlan?.frames[idx];
+            return buildImageGenerationSpec({
+              draft: normalizedDraft,
+              textMode: safeTextMode,
+              stylesOverride: liveSkills,
+              layoutsOverride: LAYOUTS,
+              provider: selectedModel.provider,
+              variationIndex: idx,
+              totalCount: resolvedCount,
+              characterSheet: resolvedCharacterSheet,
+              directedSceneDescription: directedFrame?.sceneDescription,
+              directedCameraComposition: directedFrame?.cameraAndComposition,
+              directedVisualMood: directorPlan?.visualMood,
+              directedFrameLabel: directedFrame?.label,
+              directedTextBindings:
+                safeTextMode === 'ai-title' ? directedFrame?.inImageTexts : undefined,
+              allowPromptExtend: false,
+            });
+          });
 
       onProgress?.(
         'generating',
-        resolvedCount > 1
+        singleFrameOverride
+          ? `正在使用「${selectedModel.label}」重绘「${singleFrameOverride.variationLabel || '当前画面'}」…`
+          : resolvedCount > 1
           ? `正在调用「${selectedModel.label}」并行绘制 ${resolvedCount} 张成片…`
           : `正在调用「${selectedModel.label}」绘制成片…`,
         0
@@ -3123,8 +3818,12 @@ async function startServer() {
             negativePrompt: spec.negativePrompt,
             seed: batchSeed,
             promptExtend: spec.promptExtend,
+            abortSignal,
           });
-          const imageUrl = persistGeneratedImageBuffer(buffer, mimeType);
+          if (isCancelled()) {
+            throw new Error('JOB_CANCELLED');
+          }
+          const imageUrl = await persistGeneratedImageBuffer(buffer, mimeType);
           completedCounter += 1;
           onProgress?.(
             'downloading',
@@ -3138,12 +3837,16 @@ async function startServer() {
             compiledPrompt: spec.compiledPrompt,
             overlayConfig: spec.overlayConfig,
             variationLabel: spec.variationLabel,
-            sceneBeat: directorPlan?.frames[idx]?.sceneDescription,
+            sceneBeat: singleFrameOverride?.sceneBeat || directorPlan?.frames[idx]?.sceneDescription,
             inImageTexts: spec.inImageTexts,
           };
           return item;
         })
       );
+
+      if (isCancelled()) {
+        return refundOnCancel();
+      }
 
       const succeeded: GeneratedImageItem[] = [];
       const failedReasons: string[] = [];
@@ -3217,6 +3920,9 @@ async function startServer() {
         },
       };
     } catch (err) {
+      if (isCancelled() || (err instanceof Error && err.message === 'JOB_CANCELLED')) {
+        return refundOnCancel();
+      }
       const reason = err instanceof Error ? err.message : '生图服务调用失败';
       const latest = getOrCreateUserQuota(accountKey);
       const refunded = refundCredits(latest, reservedSources, reason);
@@ -3233,10 +3939,14 @@ async function startServer() {
     }
   }
 
-  // --- Async Job-Based Image Generation (Prevents Reverse-Proxy Long-POST Connection Drops) ---
-  app.post('/api/images/jobs', (req, res) => {
+  // --- Async Job-Based Image Generation (Authenticated; Prevents Reverse-Proxy Long-POST Drops) ---
+  app.post('/api/images/jobs', requireUserAuth, (req, res) => {
     try {
-      const prepared = prepareAndReserveImageTask(req.body ?? {});
+      const userAccount = res.locals.userAccount as StoredUserAccount;
+      const prepared = prepareAndReserveImageTask({
+        ...(req.body ?? {}),
+        accountKey: userAccount.accountKey,
+      });
       if (!prepared.ok) {
         res.status(prepared.status).json(prepared.payload);
         return;
@@ -3252,17 +3962,54 @@ async function startServer() {
         quota: task.reservedQuota,
       });
 
+      const jobAbortController = new AbortController();
+      activeJobAbortControllers.set(job.jobId, jobAbortController);
+
       // Kick off background generation without holding the HTTP connection open
-      void executePreparedImageTask(task, (stage, stageText, completedCount) => {
-        imageJobStore.updateProgress(job.jobId, { stage, stageText, completedCount });
-      })
+      void executePreparedImageTask(
+        task,
+        (stage, stageText, completedCount) => {
+          imageJobStore.updateProgress(job.jobId, { stage, stageText, completedCount });
+        },
+        () => imageJobStore.isCancelled(job.jobId),
+        jobAbortController.signal
+      )
         .then((outcome) => {
           if (outcome.ok) {
-            imageJobStore.completeJob(job.jobId, outcome.payload, outcome.quota);
+            const completed = imageJobStore.completeJob(job.jobId, outcome.payload, outcome.quota);
+            if (!completed && imageJobStore.isCancelled(job.jobId)) {
+              const succeededCount =
+                typeof outcome.payload.count === 'number' && outcome.payload.count > 0
+                  ? Math.min(outcome.payload.count, task.reservedSources.length)
+                  : task.reservedSources.length;
+              const remainingToRefund = task.reservedSources.slice(0, succeededCount);
+              const latest = getOrCreateUserQuota(task.accountKey);
+              const refunded = refundCredits(
+                {
+                  ...latest,
+                  imageSuccessCount: Math.max(
+                    0,
+                    (Number(latest.imageSuccessCount) || 0) - succeededCount
+                  ),
+                },
+                remainingToRefund,
+                '已手动中止生图任务（任务收尾阶段取消），已自动退回额度'
+              );
+              saveUserQuotas({
+                ...userQuotasStore,
+                [task.accountKey]: refunded,
+              });
+              imageJobStore.failJob(job.jobId, {
+                error: `已中止生图任务（已自动退回 ${remainingToRefund.length} 次额度）`,
+                errorCode: 'JOB_CANCELLED',
+                refunded: true,
+                quota: refunded,
+              });
+            }
           } else {
             imageJobStore.failJob(job.jobId, {
               error: outcome.message,
-              errorCode: 'IMAGE_GENERATION_FAILED',
+              errorCode: outcome.cancelled ? 'JOB_CANCELLED' : 'IMAGE_GENERATION_FAILED',
               refunded: outcome.refunded,
               quota: outcome.quota,
             });
@@ -3283,6 +4030,9 @@ async function startServer() {
             refunded: true,
             quota: refunded,
           });
+        })
+        .finally(() => {
+          activeJobAbortControllers.delete(job.jobId);
         });
 
       res.setHeader('Cache-Control', 'no-store');
@@ -3305,11 +4055,40 @@ async function startServer() {
     }
   });
 
-  app.get('/api/images/jobs/:jobId', (req, res) => {
+  app.post('/api/images/jobs/:jobId/cancel', requireUserAuth, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const accountKey = sanitizeAccountKey(req.query.accountKey);
+    const userAccount = res.locals.userAccount as StoredUserAccount;
+    const accountKey = userAccount.accountKey;
     const jobId = typeof req.params.jobId === 'string' ? req.params.jobId.trim() : '';
-    if (!accountKey || !jobId) {
+    if (!jobId) {
+      res.status(400).json({ message: '缺少有效的任务中止参数。' });
+      return;
+    }
+    const cancelled = imageJobStore.cancelJob(jobId, accountKey);
+    if (!cancelled) {
+      res.status(404).json({ code: 'JOB_NOT_FOUND', message: '未找到可中止的生图任务。' });
+      return;
+    }
+    const controller = activeJobAbortControllers.get(jobId);
+    if (controller) {
+      controller.abort();
+      activeJobAbortControllers.delete(jobId);
+    }
+    res.json({
+      ok: true,
+      jobId: cancelled.jobId,
+      status: cancelled.status,
+      stage: cancelled.stage,
+      stageText: cancelled.stageText,
+    });
+  });
+
+  app.get('/api/images/jobs/:jobId', requireUserAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const userAccount = res.locals.userAccount as StoredUserAccount;
+    const accountKey = userAccount.accountKey;
+    const jobId = typeof req.params.jobId === 'string' ? req.params.jobId.trim() : '';
+    if (!jobId) {
       res.status(400).json({ message: '缺少有效的任务查询参数。' });
       return;
     }
@@ -3331,16 +4110,20 @@ async function startServer() {
       modelLabel: job.modelLabel,
       quota: job.quota,
       result: job.status === 'completed' ? job.result : undefined,
-      error: job.status === 'failed' ? job.error : undefined,
-      errorCode: job.status === 'failed' ? job.errorCode : undefined,
-      refunded: job.status === 'failed' ? job.refunded : undefined,
+      error: job.status === 'failed' || job.status === 'cancelled' ? job.error : undefined,
+      errorCode: job.status === 'failed' || job.status === 'cancelled' ? job.errorCode : undefined,
+      refunded: job.status === 'failed' || job.status === 'cancelled' ? job.refunded : undefined,
     });
   });
 
-  // --- Synchronous Compatibility Endpoint (5-Credit Quota + Admin Key + 1-4 Batch Count) ---
-  app.post('/api/images/generate', async (req, res) => {
+  // --- Synchronous Compatibility Endpoint (Authenticated; 5-Credit Quota + Admin Key + 1-4 Batch Count) ---
+  app.post('/api/images/generate', requireUserAuth, async (req, res) => {
     try {
-      const prepared = prepareAndReserveImageTask(req.body ?? {});
+      const userAccount = res.locals.userAccount as StoredUserAccount;
+      const prepared = prepareAndReserveImageTask({
+        ...(req.body ?? {}),
+        accountKey: userAccount.accountKey,
+      });
       if (!prepared.ok) {
         res.status(prepared.status).json(prepared.payload);
         return;
@@ -3404,7 +4187,16 @@ async function startServer() {
             middlewareMode: true,
             hmr: disableHmr ? false : undefined,
             ws: disableHmr ? false : undefined,
-            watch: disableHmr ? null : undefined,
+            watch: disableHmr
+              ? null
+              : {
+                  ignored: [
+                    '**/data/**',
+                    '**/dist/**',
+                    '**/public/assets/**',
+                    '**/src/assets/images/**',
+                  ],
+                },
           },
           appType: 'spa',
         })
@@ -3434,11 +4226,45 @@ async function startServer() {
         next(e);
       }
     });
+
+    const server = app.listen(PORT, HOST, () => {
+      console.log(`Handraw server running at http://${HOST}:${PORT}`);
+    });
+
+    server.on('error', (err) => {
+      console.error(`Failed to bind server on ${HOST}:${PORT}:`, err);
+      process.exit(1);
+    });
+
+    const shutdown = () => {
+      server.close(() => {
+        void vitePromise
+          .then((vite) => vite.close())
+          .catch(() => {})
+          .finally(() => process.exit(0));
+      });
+      setTimeout(() => process.exit(0), 2500).unref();
+    };
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
+    return;
   }
 
-  app.listen(PORT, HOST, () => {
+  const server = app.listen(PORT, HOST, () => {
     console.log(`Handraw server running at http://${HOST}:${PORT}`);
   });
+
+  server.on('error', (err) => {
+    console.error(`Failed to bind server on ${HOST}:${PORT}:`, err);
+    process.exit(1);
+  });
+
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2500).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 startServer();

@@ -1,227 +1,301 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  BookmarkPlus,
+  Archive,
+  Check,
   ChevronDown,
   ChevronUp,
   Download,
+  ExternalLink,
+  Loader2,
   RefreshCw,
 } from 'lucide-react';
 import type { GeneratedImageArtifact, GeneratedImageItem } from '../types';
+import { downloadImagesAsZip } from '../utils/zipExport';
 
 interface ImageOverlayStudioProps {
   artifact: GeneratedImageArtifact;
-  resolvedCount: number;
-  totalCredits: number;
-  isGenerating: boolean;
-  onSaveTemplate: () => void;
-  onViewPrompt: () => void;
+  topic?: string;
   onRegenerate: () => void;
+  onRegenerateSingleFrame?: (frameIndex: number) => void;
+  regeneratingFrameIndex?: number | null;
+  regenerating?: boolean;
 }
 
 export function ImageOverlayStudio({
   artifact,
-  resolvedCount,
-  totalCredits,
-  isGenerating,
-  onSaveTemplate,
-  onViewPrompt,
+  topic,
   onRegenerate,
+  onRegenerateSingleFrame,
+  regeneratingFrameIndex = null,
+  regenerating = false,
 }: ImageOverlayStudioProps) {
+  const items: GeneratedImageItem[] =
+    artifact.images && artifact.images.length > 0
+      ? artifact.images
+      : [
+          {
+            imageUrl: artifact.imageUrl,
+            compiledPrompt: artifact.compiledPrompt,
+            overlayConfig: artifact.overlayConfig,
+            variationLabel: '第 1 张',
+          },
+        ];
+
   const [activeIndex, setActiveIndex] = useState(0);
-  const [showCompiledPrompt, setShowCompiledPrompt] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [zipBusy, setZipBusy] = useState(false);
+  const [zipFeedback, setZipFeedback] = useState<string | null>(null);
 
-  const items: GeneratedImageItem[] = useMemo(() => {
-    if (artifact.images && artifact.images.length > 0) {
-      return artifact.images;
-    }
-    return [
-      {
-        imageUrl: artifact.imageUrl,
-        compiledPrompt: artifact.compiledPrompt,
-      },
-    ];
-  }, [artifact]);
-
-  // Reset active index when a brand-new artifact arrives
+  // Reset to frame 1 when a brand-new batch is created (single-frame regen preserves createdAt)
   useEffect(() => {
     setActiveIndex(0);
-  }, [artifact.createdAt, artifact.imageUrl]);
+    setDetailsOpen(false);
+  }, [artifact.createdAt]);
 
-  const safeIndex = Math.min(activeIndex, Math.max(0, items.length - 1));
-  const activeItem = items[safeIndex] ?? items[0];
+  const safeIndex = Math.min(activeIndex, items.length - 1);
+  const currentItem = items[safeIndex] ?? items[0];
+  const isRegeneratingThisFrame = regeneratingFrameIndex === safeIndex;
+  const isAnyBusy = regenerating || regeneratingFrameIndex !== null;
 
-  const isNoTextMode = artifact.textMode === 'no-text';
-  const modeHeadline = isNoTextMode ? '纯图无字' : '图内大字';
+  const handleDownloadCurrent = () => {
+    const link = document.createElement('a');
+    link.href = currentItem.imageUrl;
+    link.download = `drawnote-${safeIndex + 1}-${Date.now()}.png`;
+    link.click();
+  };
 
-  const generatedCount = items.length;
-  const regenerateCost = Math.max(1, resolvedCount);
-  const suffix = items.length > 1 ? `-${safeIndex + 1}` : '';
+  const handleDownloadAllZip = async () => {
+    if (zipBusy || items.length < 2) return;
+    setZipBusy(true);
+    setZipFeedback(null);
+    try {
+      const cleanTopic = (topic || 'series').trim().slice(0, 24) || 'series';
+      const res = await downloadImagesAsZip({
+        items: items.map((item, idx) => ({
+          imageUrl: item.imageUrl,
+          label: item.variationLabel || `第${idx + 1}张`,
+        })),
+        zipName: `drawnote-${cleanTopic}-${items.length}张.zip`,
+      });
+      if (res.ok) {
+        setZipFeedback(`已打包 ${res.count} 张`);
+        window.setTimeout(() => setZipFeedback(null), 2600);
+      } else {
+        setZipFeedback(res.error || '打包失败');
+        window.setTimeout(() => setZipFeedback(null), 3200);
+      }
+    } finally {
+      setZipBusy(false);
+    }
+  };
+
+  const hasDirectorNotes = Boolean(
+    currentItem.sceneBeat ||
+      (currentItem.inImageTexts && currentItem.inImageTexts.length > 0) ||
+      artifact.characterSheet
+  );
 
   return (
-    <div className="mt-4 flex flex-1 flex-col gap-4">
-      {/* Multi-Image Series Strip (shown when batchCount > 1 produced multiple frames) */}
+    <div className="space-y-3">
+      {/* Multi-frame series thumbnail strip */}
       {items.length > 1 && (
-        <div
-          role="tablist"
-          aria-label="本次生成的组图切换"
-          className="flex items-center gap-2 overflow-x-auto pb-1"
-        >
-          {items.map((item, idx) => {
-            const active = idx === safeIndex;
-            return (
-              <button
-                key={`${item.imageUrl}-${idx}`}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setActiveIndex(idx)}
-                className={`flex shrink-0 cursor-pointer items-center gap-2 rounded-[4px] border p-1.5 pr-3 text-left transition-colors ${
-                  active
-                    ? 'border-[var(--seal)] bg-[var(--accent-soft)] text-[var(--ink)]'
-                    : 'border-[var(--border)] bg-[var(--paper)] text-[var(--ink-soft)] hover:border-[var(--ink)]'
-                }`}
-              >
-                <img
-                  src={item.imageUrl}
-                  alt={item.variationLabel || `第 ${idx + 1} 张`}
-                  referrerPolicy="no-referrer"
-                  className="h-10 w-10 shrink-0 rounded-[2px] border border-black/10 object-cover"
-                />
-                <div className="min-w-0">
-                  <span className="font-tabular block whitespace-nowrap text-xs font-semibold">
-                    {item.variationLabel || `第 ${idx + 1} 张`}
-                  </span>
-                  <span className="block whitespace-nowrap text-[11px] text-[var(--muted)]">
-                    {idx + 1} / {items.length}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {items.map((item, idx) => {
+              const isActive = idx === safeIndex;
+              const isFrameLoading = regeneratingFrameIndex === idx;
+              return (
+                <button
+                  key={`${item.imageUrl}-${idx}`}
+                  type="button"
+                  onClick={() => setActiveIndex(idx)}
+                  className={`group flex cursor-pointer items-center gap-2 rounded-[4px] border p-1 pr-2.5 text-left transition-all ${
+                    isActive
+                      ? 'border-[var(--seal)] bg-[var(--accent-soft)]'
+                      : 'border-[var(--border)] bg-[var(--paper)] hover:border-[var(--ink)]'
+                  }`}
+                >
+                  <div className="relative h-9 w-9 shrink-0 overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--bg)]">
+                    <img
+                      src={item.imageUrl}
+                      alt={item.variationLabel || `第 ${idx + 1} 张`}
+                      className="h-full w-full object-cover"
+                    />
+                    {isFrameLoading && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-white">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div
+                      className={`text-[11px] font-semibold ${
+                        isActive ? 'text-[var(--seal)]' : 'text-[var(--ink)]'
+                      }`}
+                    >
+                      {item.variationLabel || `第 ${idx + 1} 张`}
+                    </div>
+                    <div className="font-tabular text-[10px] text-[var(--muted)]">
+                      {isFrameLoading ? '重绘中…' : `${idx + 1}/${items.length}`}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+          <span className="font-tabular text-[11px] text-[var(--muted)]">
+            {artifact.usedVisualDirector ? '已统一角色与光影' : `共 ${items.length} 张成片`}
+          </span>
         </div>
       )}
 
-      {/* Authentic Generated Artwork Frame (Zero Post-Hoc Overlay Layers) */}
-      <div className="overflow-hidden rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-3">
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
-          <span className="font-semibold text-[var(--ink)]">{modeHeadline}</span>
-          {artifact.usedVisualDirector && (
-            <span className="text-[11px] font-medium text-[var(--seal)]">AI 视觉导演</span>
-          )}
-        </div>
-
-        <div className="relative flex items-center justify-center rounded-[2px] bg-[#f4f1ea]">
-          <img
-            src={activeItem.imageUrl}
-            alt={activeItem.variationLabel || '生成插画成片'}
-            referrerPolicy="no-referrer"
-            data-testid="generated-artwork-image"
-            className="mx-auto max-h-[560px] w-auto max-w-full rounded-[2px] object-contain"
-          />
-        </div>
-      </div>
-
-      {/* Collapsible Visual Director Breakdown & Compiled Prompt Transparency Block */}
-      <div className="rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-4 py-3">
-        <button
-          type="button"
-          onClick={() => setShowCompiledPrompt((prev) => !prev)}
-          aria-expanded={showCompiledPrompt}
-          className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-xs font-semibold text-[var(--ink)]"
-        >
-          <span className="flex flex-wrap items-center gap-2">
-            <span>
-              生图指令与分镜拆解
-              {items.length > 1 ? `（第 ${safeIndex + 1} 张）` : ''}
+      {/* Clean native-rendered artwork preview */}
+      <div className="relative overflow-hidden rounded-[4px] border border-[var(--border)] bg-[#f4f1ea]">
+        <img
+          src={currentItem.imageUrl}
+          alt={currentItem.variationLabel || '站内生成插画成片'}
+          className={`mx-auto block max-h-[560px] w-full object-contain transition-opacity ${
+            isRegeneratingThisFrame ? 'opacity-45' : 'opacity-100'
+          }`}
+        />
+        {isRegeneratingThisFrame && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#171716]/35 px-4 text-center text-white backdrop-blur-[2px]">
+            <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+            <span className="text-xs font-semibold">
+              正在保留本套角色与画风，单独重绘「{currentItem.variationLabel || `第 ${safeIndex + 1} 张`}」…
             </span>
-          </span>
-          {showCompiledPrompt ? (
-            <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" aria-hidden="true" />
-          ) : (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" aria-hidden="true" />
-          )}
-        </button>
-        {showCompiledPrompt && (
-          <div className="mt-2.5 space-y-2.5 border-t border-[var(--border)] pt-2.5 text-xs leading-relaxed text-[var(--ink-soft)]">
-            {artifact.characterSheet && (
-              <div>
-                <span className="font-semibold text-[var(--ink)]">统一角色 / 主体设定卡：</span>
-                <span>{artifact.characterSheet}</span>
-              </div>
-            )}
-            {activeItem.sceneBeat && (
-              <div>
-                <span className="font-semibold text-[var(--ink)]">当前画面具象脚本：</span>
-                <span>{activeItem.sceneBeat}</span>
-              </div>
-            )}
-            {activeItem.inImageTexts && activeItem.inImageTexts.length > 0 && (
-              <div>
-                <span className="block font-semibold text-[var(--ink)]">
-                  图内原生文字绑定（直接绘入画面）：
-                </span>
-                <ul className="mt-1 space-y-1 text-[var(--ink-soft)]">
-                  {activeItem.inImageTexts.map((binding, idx) => (
-                    <li key={`${binding.text}-${idx}`}>
-                      <span className="font-medium text-[var(--ink)]">「{binding.text}」</span>
-                      <span className="text-[var(--muted)]"> → {binding.placement}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            <div>
-              <span className="block font-semibold text-[var(--ink)]">
-                实际发送给生图模型的指令{artifact.seed ? `（同批次锁定种子 ${artifact.seed}）` : ''}：
-              </span>
-              <p className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap text-[var(--muted)]">
-                {activeItem.compiledPrompt || artifact.compiledPrompt || artifact.promptText}
-              </p>
-            </div>
           </div>
         )}
       </div>
 
-      {/* Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <span className="text-xs text-[var(--muted)]">
-          {artifact.modelLabel} · 本次 {generatedCount} 张 · 剩余 {totalCredits} 次
-        </span>
+      {/* Collapsible Visual Director breakdown (kept clean and out of the way by default) */}
+      {hasDirectorNotes && (
+        <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)]">
+          <button
+            type="button"
+            onClick={() => setDetailsOpen((prev) => !prev)}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[11px] font-medium text-[var(--ink-soft)] hover:text-[var(--ink)]"
+          >
+            <span className="truncate">
+              分镜与画面说明
+              {currentItem.variationLabel ? ` · ${currentItem.variationLabel}` : ''}
+            </span>
+            {detailsOpen ? (
+              <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+            )}
+          </button>
+          {detailsOpen && (
+            <div className="space-y-1.5 border-t border-[var(--border)] px-3 py-2.5 text-[11px] leading-relaxed text-[var(--ink-soft)]">
+              {currentItem.sceneBeat && (
+                <p>
+                  <span className="font-semibold text-[var(--ink)]">本张画面：</span>
+                  {currentItem.sceneBeat}
+                </p>
+              )}
+              {currentItem.inImageTexts && currentItem.inImageTexts.length > 0 && (
+                <p>
+                  <span className="font-semibold text-[var(--ink)]">画面内文字：</span>
+                  {currentItem.inImageTexts.map((b) => b.text).filter(Boolean).join(' / ')}
+                </p>
+              )}
+              {artifact.characterSheet && (
+                <p>
+                  <span className="font-semibold text-[var(--ink)]">主角与氛围锚点：</span>
+                  {artifact.characterSheet}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Clean Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
+          <span className="font-semibold text-[var(--ink)]">{artifact.modelLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span className="font-tabular">{artifact.ratio}</span>
+          {items.length > 1 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-tabular">
+                第 {safeIndex + 1}/{items.length} 张
+              </span>
+            </>
+          )}
+          <span aria-hidden="true">·</span>
+          <span>{artifact.textMode === 'no-text' ? '纯画无字' : '原生中文排版'}</span>
+        </div>
+
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={onSaveTemplate}
-            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
+            onClick={handleDownloadCurrent}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] bg-[var(--ink)] px-3.5 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b]"
           >
-            <BookmarkPlus className="h-3.5 w-3.5 text-[var(--seal)]" aria-hidden="true" />
-            <span>保存模板</span>
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{items.length > 1 ? '下载本张' : '下载高清图'}</span>
           </button>
-          <button
-            type="button"
-            onClick={onViewPrompt}
-            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
+
+          {items.length > 1 && (
+            <button
+              type="button"
+              onClick={handleDownloadAllZip}
+              disabled={zipBusy}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--ink)] disabled:opacity-50"
+            >
+              {zipBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : zipFeedback && zipFeedback.startsWith('已打包') ? (
+                <Check className="h-3.5 w-3.5 text-[var(--green)]" aria-hidden="true" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{zipBusy ? '打包中…' : zipFeedback || `打包下载全部 (${items.length}张)`}</span>
+            </button>
+          )}
+
+          {items.length > 1 && onRegenerateSingleFrame && (
+            <button
+              type="button"
+              onClick={() => onRegenerateSingleFrame(safeIndex)}
+              disabled={isAnyBusy}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--seal)]/45 bg-[var(--accent-soft)] px-3 py-2 text-xs font-semibold text-[var(--seal)] transition-colors hover:border-[var(--seal)] disabled:opacity-50"
+              title="保留同套角色与画风锚点，仅重绘当前选中的这一张（消耗 1 积分）"
+            >
+              {isRegeneratingThisFrame ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{isRegeneratingThisFrame ? '重绘中…' : '单张重绘 · 耗1次'}</span>
+            </button>
+          )}
+
+          <a
+            href={currentItem.imageUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-2.5 py-2 text-xs font-medium text-[var(--ink-soft)] hover:border-[var(--ink)] hover:text-[var(--ink)]"
           >
-            <span>查看提示词稿</span>
-          </button>
+            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>原图</span>
+          </a>
+
           <button
             type="button"
             onClick={onRegenerate}
-            disabled={isGenerating || totalCredits < regenerateCost}
-            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
+            disabled={isAnyBusy}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
           >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>
-              重绘{regenerateCost > 1 ? ` ${regenerateCost} 张` : ''} · 耗{regenerateCost}次
-            </span>
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${regenerating ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{items.length > 1 ? '整套重绘' : '再绘一张'}</span>
           </button>
-          <a
-            href={activeItem.imageUrl}
-            download={`drawnote${suffix}-${Date.now()}.png`}
-            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[var(--seal)]"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{items.length > 1 ? `下载第 ${safeIndex + 1} 张` : '下载成片'}</span>
-          </a>
         </div>
       </div>
     </div>

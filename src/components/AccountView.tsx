@@ -1,24 +1,30 @@
 import { useEffect, useState } from 'react';
 import {
+  Archive,
   ArrowUpRight,
   Bookmark,
   Check,
   Copy,
   Download,
+  Gift,
   KeyRound,
+  Loader2,
   LogOut,
   Pencil,
   Pin,
   RotateCcw,
   Trash2,
+  Users,
 } from 'lucide-react';
 import { LAYOUTS, PURPOSES, STYLES } from '../data/catalog';
 import { summarizeDraftConditions } from '../utils/promptEngine';
+import { downloadImagesAsZip } from '../utils/zipExport';
 import type {
   CreationDraft,
   CreditPlan,
   PaymentOrderRecord,
   PromptHistoryRecord,
+  ReferralSummary,
   StyleItem,
   UserSession,
   UserTemplate,
@@ -75,6 +81,8 @@ export function AccountView({
 }: AccountViewProps) {
   const [taskFilter, setTaskFilter] = useState<'all' | 'prompt' | 'image'>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [activeFrameByRecordId, setActiveFrameByRecordId] = useState<Record<string, number>>({});
+  const [zipBusyRecordId, setZipBusyRecordId] = useState<string | null>(null);
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
   const [editingTemplateName, setEditingTemplateName] = useState('');
   const [redeemInput, setRedeemInput] = useState('');
@@ -82,6 +90,10 @@ export function AccountView({
     null
   );
   const [inviteCopied, setInviteCopied] = useState(false);
+  const [inviteCodeCopied, setInviteCodeCopied] = useState(false);
+  const [inviteCopyError, setInviteCopyError] = useState<string | null>(null);
+  const [referralSummary, setReferralSummary] = useState<ReferralSummary | null>(null);
+  const [referralLoading, setReferralLoading] = useState(false);
 
   // Alipay plans & user orders state
   const [creditPlans, setCreditPlans] = useState<CreditPlan[]>([]);
@@ -114,14 +126,15 @@ export function AccountView({
   }, []);
 
   useEffect(() => {
-    if (!userAuthToken) {
+    if (!session && !userAuthToken) {
       setPaymentOrders([]);
       return;
     }
     let cancelled = false;
     setOrdersLoading(true);
     fetch('/api/payments/orders', {
-      headers: { Authorization: `Bearer ${userAuthToken}` },
+      credentials: 'same-origin',
+      headers: userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : undefined,
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -138,11 +151,40 @@ export function AccountView({
     return () => {
       cancelled = true;
     };
-  }, [userAuthToken, ordersRefreshKey, activeTab]);
+  }, [session?.accountKey, userAuthToken, ordersRefreshKey, activeTab]);
+
+  useEffect(() => {
+    if (!session && !userAuthToken) {
+      setReferralSummary(null);
+      return;
+    }
+    let cancelled = false;
+    setReferralLoading(true);
+    fetch('/api/referrals/me', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : undefined,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.ok && data.summary) {
+          setReferralSummary(data.summary as ReferralSummary);
+        }
+      })
+      .catch(() => {
+        // Ignore referral fetch error
+      })
+      .finally(() => {
+        if (!cancelled) setReferralLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.accountKey, userAuthToken, activeTab]);
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!userAuthToken || pwBusy) return;
+    if ((!session && !userAuthToken) || pwBusy) return;
     setPwFeedback(null);
     if (nextPassword.length < 8 || nextPassword.length > 72) {
       setPwFeedback({ ok: false, message: '新密码长度需在 8–72 位之间。' });
@@ -156,9 +198,10 @@ export function AccountView({
     try {
       const res = await fetch('/api/auth/change-password', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${userAuthToken}`,
+          ...(userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : {}),
         },
         body: JSON.stringify({
           currentPassword: curPassword,
@@ -198,13 +241,55 @@ export function AccountView({
     return item.type === taskFilter;
   });
 
-  const handleCopyTask = async (record: PromptHistoryRecord) => {
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to legacy execCommand fallback
+      }
+    }
     try {
-      await navigator.clipboard.writeText(record.promptText);
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return Boolean(copied);
+    } catch {
+      return false;
+    }
+  };
+
+  const handleCopyTask = async (record: PromptHistoryRecord) => {
+    const ok = await copyTextToClipboard(record.promptText);
+    if (ok) {
       setCopiedId(record.id);
       window.setTimeout(() => setCopiedId(null), 1800);
-    } catch {
-      // Fallback ignored cleanly
+    }
+  };
+
+  const handleDownloadRecordZip = async (record: PromptHistoryRecord) => {
+    if (!record.images || record.images.length < 2 || zipBusyRecordId) return;
+    setZipBusyRecordId(record.id);
+    try {
+      const cleanTopic = (record.draft.topic || 'series').trim().slice(0, 20) || 'series';
+      await downloadImagesAsZip({
+        items: record.images.map((img, idx) => ({
+          imageUrl: img.imageUrl,
+          label: img.variationLabel || `第${idx + 1}张`,
+        })),
+        zipName: `drawnote-${cleanTopic}-${record.images.length}张.zip`,
+      });
+    } finally {
+      setZipBusyRecordId(null);
     }
   };
 
@@ -223,17 +308,34 @@ export function AccountView({
     }
   };
 
+  const inviteCode = referralSummary?.inviteCode || '';
+  const inviteLink = inviteCode
+    ? `${window.location.origin}/?invite=${encodeURIComponent(inviteCode)}`
+    : '';
+
   const handleCopyInvite = async () => {
-    const inviteSeed =
-      session.email?.split('@')[0] ||
-      (session.phone ? `u${session.phone.slice(-4)}` : session.displayName);
-    const link = `${window.location.origin}/?invite=${encodeURIComponent(inviteSeed)}`;
-    try {
-      await navigator.clipboard.writeText(link);
+    if (!inviteLink) return;
+    setInviteCopyError(null);
+    const ok = await copyTextToClipboard(inviteLink);
+    if (ok) {
       setInviteCopied(true);
       window.setTimeout(() => setInviteCopied(false), 2000);
-    } catch {
-      setInviteCopied(true);
+    } else {
+      setInviteCopied(false);
+      setInviteCopyError('当前浏览器环境限制自动复制，请手动选中上方邀请链接复制。');
+    }
+  };
+
+  const handleCopyInviteCode = async () => {
+    if (!inviteCode) return;
+    setInviteCopyError(null);
+    const ok = await copyTextToClipboard(inviteCode);
+    if (ok) {
+      setInviteCodeCopied(true);
+      window.setTimeout(() => setInviteCodeCopied(false), 2000);
+    } else {
+      setInviteCodeCopied(false);
+      setInviteCopyError(`当前浏览器环境限制自动复制，请手动复制邀请码：${inviteCode}`);
     }
   };
 
@@ -258,7 +360,7 @@ export function AccountView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
-          {(session.authType === 'email' || session.authType === 'phone') && userAuthToken && (
+          {(session.authType === 'email' || session.authType === 'phone') && (
             <button
               type="button"
               onClick={() => {
@@ -291,7 +393,7 @@ export function AccountView({
       </div>
 
       {/* Collapsible Account Change Password Form */}
-      {pwPanelOpen && (session.authType === 'email' || session.authType === 'phone') && userAuthToken && (
+      {pwPanelOpen && (session.authType === 'email' || session.authType === 'phone') && (
         <form
           onSubmit={handleChangePassword}
           className="mt-5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5"
@@ -444,22 +546,38 @@ export function AccountView({
       <div className="mt-6">
         {activeTab === 'credits' && (
           <div className="divide-y divide-[var(--border)] rounded-[4px] border border-[var(--border)] bg-[var(--paper)]">
-            {session.creditLogs.map((log) => (
-              <div
-                key={log.id}
-                className="flex items-center justify-between gap-4 px-5 py-4"
-              >
-                <div>
-                  <h3 className="text-sm font-semibold text-[var(--ink)]">{log.title}</h3>
-                  <p className="mt-0.5 text-xs text-[var(--muted)]">
-                    {log.createdAt} · {log.detail}
-                  </p>
-                </div>
-                <span className="font-tabular text-sm font-semibold text-[var(--seal)]">
-                  {log.delta}
-                </span>
+            {session.creditLogs.length === 0 ? (
+              <div className="p-8 text-center">
+                <p className="text-sm font-medium text-[var(--ink)]">暂无积分变动记录</p>
+                <p className="mt-1 text-xs text-[var(--muted)]">
+                  生图扣费、任务失败自动退回、兑换码与支付宝充值记录均会实时记录于此。
+                </p>
               </div>
-            ))}
+            ) : (
+              session.creditLogs.map((log) => {
+                const isPositive = /(^|\s)\+\d/.test(log.delta.trim());
+                return (
+                  <div
+                    key={log.id}
+                    className="flex items-center justify-between gap-4 px-5 py-4"
+                  >
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-semibold text-[var(--ink)]">{log.title}</h3>
+                      <p className="mt-0.5 text-xs text-[var(--muted)]">
+                        {log.createdAt} · {log.detail}
+                      </p>
+                    </div>
+                    <span
+                      className={`font-tabular shrink-0 text-sm font-semibold ${
+                        isPositive ? 'text-[var(--green)]' : 'text-[var(--seal)]'
+                      }`}
+                    >
+                      {log.delta}
+                    </span>
+                  </div>
+                );
+              })
+            )}
           </div>
         )}
 
@@ -512,6 +630,16 @@ export function AccountView({
                   const style =
                     styles.find((s) => s.id === item.draft.styleId) ??
                     STYLES.find((s) => s.id === item.draft.styleId);
+                  const multiImages =
+                    item.type === 'image' && item.images && item.images.length > 1
+                      ? item.images
+                      : null;
+                  const activeIdx = multiImages
+                    ? Math.min(activeFrameByRecordId[item.id] ?? 0, multiImages.length - 1)
+                    : 0;
+                  const displayedImageUrl = multiImages
+                    ? multiImages[activeIdx]?.imageUrl || item.imageUrl
+                    : item.imageUrl;
                   return (
                     <article
                       key={item.id}
@@ -532,17 +660,63 @@ export function AccountView({
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-tabular">{item.draft.ratio}</span>
+                          {multiImages && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-tabular font-semibold text-[var(--seal)]">
+                                共 {multiImages.length} 张组图
+                              </span>
+                            </>
+                          )}
                         </div>
                         <span className="font-tabular">{item.createdAt}</span>
                       </div>
 
-                      {item.type === 'image' && item.imageUrl && (
-                        <div className="mt-3 overflow-hidden rounded-[4px] border border-[var(--border)] bg-[var(--bg)]">
-                          <img
-                            src={item.imageUrl}
-                            alt={item.draft.topic || style?.title || '生成插画作品'}
-                            className="max-h-72 w-full object-contain"
-                          />
+                      {item.type === 'image' && displayedImageUrl && (
+                        <div className="mt-3 space-y-2">
+                          <div className="overflow-hidden rounded-[4px] border border-[var(--border)] bg-[var(--bg)]">
+                            <img
+                              src={displayedImageUrl}
+                              alt={
+                                multiImages?.[activeIdx]?.variationLabel ||
+                                item.draft.topic ||
+                                style?.title ||
+                                '生成插画作品'
+                              }
+                              className="max-h-72 w-full object-contain"
+                            />
+                          </div>
+                          {multiImages && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {multiImages.map((frame, idx) => {
+                                const isCurrent = idx === activeIdx;
+                                return (
+                                  <button
+                                    key={`${frame.imageUrl}-${idx}`}
+                                    type="button"
+                                    onClick={() =>
+                                      setActiveFrameByRecordId((prev) => ({
+                                        ...prev,
+                                        [item.id]: idx,
+                                      }))
+                                    }
+                                    className={`flex cursor-pointer items-center gap-1.5 rounded-[3px] border p-1 pr-2 text-left text-[11px] transition-colors ${
+                                      isCurrent
+                                        ? 'border-[var(--seal)] bg-[var(--accent-soft)] font-semibold text-[var(--seal)]'
+                                        : 'border-[var(--border)] bg-[var(--bg)] text-[var(--ink-soft)] hover:border-[var(--ink)]'
+                                    }`}
+                                  >
+                                    <img
+                                      src={frame.imageUrl}
+                                      alt={frame.variationLabel || `第 ${idx + 1} 张`}
+                                      className="h-7 w-7 shrink-0 rounded-[2px] object-cover"
+                                    />
+                                    <span>{frame.variationLabel || `第 ${idx + 1} 张`}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -551,15 +725,34 @@ export function AccountView({
                       </p>
 
                       <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
-                        {item.type === 'image' && item.imageUrl && (
+                        {item.type === 'image' && displayedImageUrl && (
                           <a
-                            href={item.imageUrl}
-                            download={`handraw-${item.id}.png`}
+                            href={displayedImageUrl}
+                            download={`handraw-${item.id}-${activeIdx + 1}.png`}
                             className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
                           >
                             <Download className="h-3.5 w-3.5" />
-                            <span>下载图片</span>
+                            <span>{multiImages ? '下载当前张' : '下载图片'}</span>
                           </a>
+                        )}
+                        {multiImages && (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadRecordZip(item)}
+                            disabled={zipBusyRecordId === item.id}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
+                          >
+                            {zipBusyRecordId === item.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Archive className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {zipBusyRecordId === item.id
+                                ? '打包中…'
+                                : `打包下载 (${multiImages.length}张)`}
+                            </span>
+                          </button>
                         )}
                         <button
                           type="button"
@@ -829,11 +1022,7 @@ export function AccountView({
               {/* Recent Alipay Orders */}
               <div className="mt-5 border-t border-[var(--border)] pt-4">
                 <h3 className="text-xs font-semibold text-[var(--ink)]">支付宝充值记录</h3>
-                {!userAuthToken ? (
-                  <p className="mt-2 text-xs text-[var(--muted)]">
-                    重新验证登录后可查看本账号历史支付宝订单明细。
-                  </p>
-                ) : ordersLoading ? (
+                {ordersLoading ? (
                   <p className="mt-2 text-xs text-[var(--muted)]">正在加载充值记录…</p>
                 ) : paymentOrders.length === 0 ? (
                   <p className="mt-2 text-xs text-[var(--muted)]">
@@ -925,31 +1114,204 @@ export function AccountView({
             </div>
 
             <div className="rounded-[4px] border border-[var(--border)] bg-[var(--paper)] p-5 sm:p-6">
-              <h2 className="font-editorial text-base font-bold text-[var(--ink)]">
-                邀请好友 · 获赠更多创作积分
-              </h2>
-              <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
-                好友通过你的链接注册后即享有新用户初始积分；完成首次站内生图后，双方均可获得活动积分奖励。
-              </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Gift className="h-4 w-4 text-[var(--seal)]" aria-hidden="true" />
+                    <h2 className="font-editorial text-base font-bold text-[var(--ink)]">
+                      邀请好友 · 赚取免费创作积分
+                    </h2>
+                  </div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
+                    每成功邀请 <strong className="font-semibold text-[var(--ink)]">1 位好友</strong>{' '}
+                    通过专属链接注册，你立即获赠{' '}
+                    <strong className="font-semibold text-[var(--green)]">
+                      +{referralSummary?.rewardPerInvite ?? 5} 积分
+                    </strong>
+                    （单账号最多可获{' '}
+                    <strong className="font-semibold text-[var(--ink)]">
+                      {referralSummary?.maxRewardedInvitees ?? 5} 人
+                    </strong>{' '}
+                    邀约奖励，最高累计 +
+                    {(referralSummary?.rewardPerInvite ?? 5) *
+                      (referralSummary?.maxRewardedInvitees ?? 5)}{' '}
+                    积分）；好友也将额外获赠 +{referralSummary?.inviteeBonus ?? 5} 积分新人欢迎礼。
+                  </p>
+                </div>
+                {referralSummary && (
+                  <span
+                    className={`font-tabular shrink-0 rounded-[3px] border px-2.5 py-1 text-[11px] font-semibold ${
+                      referralSummary.remainingRewardSlots > 0
+                        ? 'border-[#c5dccb] bg-[#f2f9f4] text-[var(--green)]'
+                        : 'border-[var(--border)] bg-[var(--bg)] text-[var(--muted)]'
+                    }`}
+                  >
+                    {referralSummary.remainingRewardSlots > 0
+                      ? `还可邀 ${referralSummary.remainingRewardSlots} 人拿奖励`
+                      : '已领满 5/5 人上限'}
+                  </span>
+                )}
+              </div>
 
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleCopyInvite}
-                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-[4px] bg-[var(--ink)] px-5 py-2.5 text-xs font-semibold text-[#fbf9f4] hover:bg-[#2e2e2b] sm:min-h-0"
-                >
-                  {inviteCopied ? (
-                    <>
-                      <Check className="h-3.5 w-3.5" />
-                      <span>邀请链接已复制</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      <span>复制专属邀请链接</span>
-                    </>
+              {/* Referral Progress & Stats */}
+              <div className="mt-4 grid grid-cols-3 gap-2.5">
+                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                  <p className="text-[11px] text-[var(--muted)]">已享奖励人数</p>
+                  <p className="font-tabular mt-1 text-lg font-bold text-[var(--ink)]">
+                    {referralSummary?.rewardedCount ?? 0}
+                    <span className="text-xs font-normal text-[var(--muted)]">
+                      {' '}
+                      / {referralSummary?.maxRewardedInvitees ?? 5} 人
+                    </span>
+                  </p>
+                </div>
+                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                  <p className="text-[11px] text-[var(--muted)]">累计获赠积分</p>
+                  <p className="font-tabular mt-1 text-lg font-bold text-[var(--green)]">
+                    +{referralSummary?.totalCreditsEarned ?? 0}
+                  </p>
+                </div>
+                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5">
+                  <p className="text-[11px] text-[var(--muted)]">剩余奖励名额</p>
+                  <p className="font-tabular mt-1 text-lg font-bold text-[var(--seal)]">
+                    {referralSummary?.remainingRewardSlots ?? 5} 人
+                  </p>
+                </div>
+              </div>
+
+              {/* Progress Bar */}
+              <div className="mt-3">
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg)]">
+                  <div
+                    className="h-full rounded-full bg-[var(--green)] transition-all duration-300"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        ((referralSummary?.rewardedCount ?? 0) /
+                          Math.max(1, referralSummary?.maxRewardedInvitees ?? 5)) *
+                          100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Unique Invite Link & Code Copy Box */}
+              <div className="mt-4 rounded-[4px] border border-[var(--border)] bg-[var(--bg)] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-[var(--ink-soft)]">你的专属邀请链接</span>
+                  {inviteCode && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyInviteCode()}
+                      className="font-tabular inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-[var(--seal)] hover:underline"
+                    >
+                      <span>邀请码：{inviteCode}</span>
+                      {inviteCodeCopied ? (
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                      )}
+                    </button>
                   )}
-                </button>
+                </div>
+
+                <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    readOnly
+                    aria-label="专属邀请链接"
+                    value={
+                      referralLoading
+                        ? '正在生成你的专属邀请链接…'
+                        : inviteLink || '登录后自动生成专属链接'
+                    }
+                    className="font-mono min-w-0 flex-1 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs text-[var(--ink-soft)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!inviteLink}
+                    onClick={() => void handleCopyInvite()}
+                    className="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[4px] bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b] disabled:opacity-50 sm:min-h-0"
+                  >
+                    {inviteCopied ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>已复制邀请链接</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>复制专属邀请链接</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                {inviteCopyError && (
+                  <p className="mt-2 text-[11px] font-medium text-[#9e3124]" role="alert">
+                    {inviteCopyError}
+                  </p>
+                )}
+              </div>
+
+              {referralSummary?.invitedBy && (
+                <p className="mt-3 rounded-[4px] border border-[#c5dccb] bg-[#f4faf6] px-3 py-2 text-xs text-[var(--green)]">
+                  你是通过好友「{referralSummary.invitedBy.inviterDisplayName}」的邀请码{' '}
+                  <span className="font-mono font-semibold">
+                    {referralSummary.invitedBy.inviteCode}
+                  </span>{' '}
+                  加入画语的，注册时已额外获赠 +{referralSummary.invitedBy.bonusCredits} 积分。
+                </p>
+              )}
+
+              {/* Invited Friends History */}
+              <div className="mt-5 border-t border-[var(--border)] pt-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
+                    <Users className="h-3.5 w-3.5 text-[var(--muted)]" aria-hidden="true" />
+                    <span>邀请记录</span>
+                  </h3>
+                  <span className="font-tabular text-[11px] text-[var(--muted)]">
+                    共邀请 {referralSummary?.totalInvited ?? 0} 位好友
+                  </span>
+                </div>
+
+                {referralLoading && !referralSummary ? (
+                  <p className="mt-2 text-xs text-[var(--muted)]">正在加载邀请记录…</p>
+                ) : !referralSummary || referralSummary.records.length === 0 ? (
+                  <p className="mt-2 text-xs text-[var(--muted)]">
+                    暂无好友通过你的链接注册。把上方链接发给朋友，注册成功后积分即时到账。
+                  </p>
+                ) : (
+                  <div className="mt-2.5 divide-y divide-[var(--border)] rounded-[4px] border border-[var(--border)] bg-[var(--bg)]">
+                    {referralSummary.records.map((rec) => (
+                      <div
+                        key={rec.id}
+                        className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-[var(--ink)]">
+                            {rec.inviteeDisplayName}
+                          </p>
+                          <p className="font-tabular mt-0.5 text-[11px] text-[var(--muted)]">
+                            注册时间：{rec.createdAt}
+                          </p>
+                        </div>
+                        <span
+                          className={`font-tabular shrink-0 text-xs font-semibold ${
+                            rec.inviterRewardCredits > 0
+                              ? 'text-[var(--green)]'
+                              : 'text-[var(--muted)]'
+                          }`}
+                        >
+                          {rec.inviterRewardCredits > 0
+                            ? `+${rec.inviterRewardCredits} 积分`
+                            : '已达 5 人上限'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>

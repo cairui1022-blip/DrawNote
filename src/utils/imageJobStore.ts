@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import type { ImageTextMode, ServerUserQuota } from '../types';
 
-export type ImageJobStatus = 'running' | 'completed' | 'failed';
+export type ImageJobStatus = 'running' | 'completed' | 'failed' | 'cancelled';
 
 export type ImageJobStage =
   | 'preparing'
@@ -9,7 +9,8 @@ export type ImageJobStage =
   | 'generating'
   | 'downloading'
   | 'completed'
-  | 'failed';
+  | 'failed'
+  | 'cancelled';
 
 export interface ImageJobRecord {
   jobId: string;
@@ -94,7 +95,7 @@ export class ImageJobStore {
   updateProgress(
     jobId: string,
     patch: {
-      stage: Exclude<ImageJobStage, 'completed' | 'failed'>;
+      stage: Exclude<ImageJobStage, 'completed' | 'failed' | 'cancelled'>;
       stageText: string;
       completedCount?: number;
     },
@@ -111,6 +112,28 @@ export class ImageJobStore {
     return { ...job };
   }
 
+  cancelJob(
+    jobId: string,
+    accountKey: string,
+    nowMs = Date.now()
+  ): ImageJobRecord | null {
+    const job = this.jobs.get(jobId);
+    if (!job || job.accountKey !== accountKey) return null;
+    if (job.status !== 'running') return { ...job };
+    job.status = 'cancelled';
+    job.stage = 'cancelled';
+    job.stageText = '任务已中止，正在退回未完成额度…';
+    job.error = '已手动中止生图任务';
+    job.errorCode = 'JOB_CANCELLED';
+    job.updatedAtMs = nowMs;
+    return { ...job };
+  }
+
+  isCancelled(jobId: string): boolean {
+    const job = this.jobs.get(jobId);
+    return Boolean(job && job.status === 'cancelled');
+  }
+
   completeJob(
     jobId: string,
     result: Record<string, unknown>,
@@ -118,7 +141,7 @@ export class ImageJobStore {
     nowMs = Date.now()
   ): ImageJobRecord | null {
     const job = this.jobs.get(jobId);
-    if (!job) return null;
+    if (!job || job.status === 'cancelled') return null;
     const count =
       typeof result.count === 'number' && result.count > 0 ? result.count : job.totalCount;
     job.status = 'completed';
@@ -145,8 +168,10 @@ export class ImageJobStore {
   ): ImageJobRecord | null {
     const job = this.jobs.get(jobId);
     if (!job) return null;
-    job.status = 'failed';
-    job.stage = 'failed';
+    if (job.status !== 'cancelled') {
+      job.status = 'failed';
+      job.stage = 'failed';
+    }
     job.stageText = payload.error;
     job.error = payload.error;
     job.errorCode = payload.errorCode;

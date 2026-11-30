@@ -1,6 +1,11 @@
-import { useEffect, useState } from 'react';
-import { Eye, EyeOff, Mail, Send, Smartphone } from 'lucide-react';
-import type { AuthMethod, PublicSystemSettings, ServerUserQuota } from '../types';
+import { useEffect, useRef, useState } from 'react';
+import { Eye, EyeOff, Gift, Mail, Send, Smartphone } from 'lucide-react';
+import type {
+  AuthMethod,
+  PublicSystemSettings,
+  ReferralPublicInfo,
+  ServerUserQuota,
+} from '../types';
 
 export interface LoginSuccessPayload {
   authType: AuthMethod;
@@ -9,11 +14,13 @@ export interface LoginSuccessPayload {
   token?: string;
   quota?: ServerUserQuota;
   emailVerified?: boolean;
+  referralBonus?: { credits: number; inviterName: string } | null;
 }
 
 interface LoginViewProps {
   publicSettings: PublicSystemSettings;
   presetNotice?: string;
+  pendingInviteCode?: string | null;
   onSuccess: (payload: LoginSuccessPayload) => void;
   onOpenPolicy: () => void;
   onOpenAdmin: () => void;
@@ -27,6 +34,7 @@ const PHONE_RE = /^1[3-9]\d{9}$/;
 export function LoginView({
   publicSettings,
   presetNotice,
+  pendingInviteCode,
   onSuccess,
   onOpenPolicy,
   onOpenAdmin,
@@ -34,7 +42,10 @@ export function LoginView({
   const [authTab, setAuthTab] = useState<AuthMethod>(() =>
     publicSettings.defaultAuthTab === 'phone' ? 'phone' : 'email'
   );
-  const [subMode, setSubMode] = useState<AuthSubMode>('login');
+  const userPickedTabRef = useRef(false);
+  const [subMode, setSubMode] = useState<AuthSubMode>(() =>
+    pendingInviteCode && publicSettings.allowRegistration ? 'register' : 'login'
+  );
 
   // Shared credentials state
   const [email, setEmail] = useState('');
@@ -44,6 +55,11 @@ export function LoginView({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
+  // Optional invite code state
+  const [inviteCodeInput, setInviteCodeInput] = useState(() => pendingInviteCode || '');
+  const [resolvedInvite, setResolvedInvite] = useState<ReferralPublicInfo | null>(null);
+  const [inviteChecking, setInviteChecking] = useState(false);
+
   // Optional registration verification code (email only, if enabled by admin)
   const [codeInput, setCodeInput] = useState('');
   const [cooldown, setCooldown] = useState(0);
@@ -52,6 +68,62 @@ export function LoginView({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    if (!userPickedTabRef.current) {
+      setAuthTab(publicSettings.defaultAuthTab === 'phone' ? 'phone' : 'email');
+    }
+  }, [publicSettings.defaultAuthTab]);
+
+  useEffect(() => {
+    if (pendingInviteCode) {
+      setInviteCodeInput(pendingInviteCode);
+      if (publicSettings.allowRegistration) {
+        setSubMode('register');
+      }
+    }
+  }, [pendingInviteCode, publicSettings.allowRegistration]);
+
+  useEffect(() => {
+    const clean = inviteCodeInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (clean.length < 6) {
+      setResolvedInvite(null);
+      setInviteChecking(false);
+      return;
+    }
+    let cancelled = false;
+    setInviteChecking(true);
+    const timer = window.setTimeout(() => {
+      fetch(`/api/referrals/resolve?code=${encodeURIComponent(clean)}`, { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (cancelled) return;
+          if (data?.valid) {
+            setResolvedInvite(data as ReferralPublicInfo);
+          } else {
+            setResolvedInvite({
+              valid: false,
+              inviteCode: clean,
+              inviterName: '',
+              rewardPerInvite: 5,
+              inviteeBonus: 5,
+              maxRewardedInvitees: 5,
+              inviterHasSlots: false,
+            });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setResolvedInvite(null);
+        })
+        .finally(() => {
+          if (!cancelled) setInviteChecking(false);
+        });
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [inviteCodeInput]);
 
   useEffect(() => {
     if (!publicSettings.allowRegistration && subMode === 'register') {
@@ -125,6 +197,7 @@ export function LoginView({
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           authTab === 'phone'
@@ -200,6 +273,7 @@ export function LoginView({
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           authTab === 'phone'
@@ -208,6 +282,7 @@ export function LoginView({
                 phone: cleanedPhone,
                 password,
                 displayName: displayName.trim(),
+                inviteCode: inviteCodeInput.trim() || undefined,
               }
             : {
                 authType: 'email',
@@ -215,6 +290,7 @@ export function LoginView({
                 password,
                 displayName: displayName.trim(),
                 verificationCode: codeInput.trim(),
+                inviteCode: inviteCodeInput.trim() || undefined,
               }
         ),
       });
@@ -234,6 +310,7 @@ export function LoginView({
         token: data.token,
         quota: data.quota as ServerUserQuota | undefined,
         emailVerified: Boolean(data.user?.emailVerified),
+        referralBonus: data.referralBonus ?? null,
       });
     } catch {
       setErrorMsg('网络请求异常，注册未能完成。');
@@ -249,6 +326,20 @@ export function LoginView({
           <p className="mb-4 rounded-[4px] border border-[var(--seal)]/25 bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs text-[var(--seal)]">
             {presetNotice}
           </p>
+        )}
+
+        {resolvedInvite?.valid && (
+          <div className="mb-4 flex items-start gap-2.5 rounded-[4px] border border-[#c5dccb] bg-[#f2f9f4] px-3.5 py-2.5 text-xs text-[var(--green)]">
+            <Gift className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0 leading-relaxed">
+              <p className="font-semibold">
+                受好友「{resolvedInvite.inviterName}」邀请加入画语
+              </p>
+              <p className="mt-0.5 text-[11px] opacity-90">
+                完成新账号注册即可额外获赠 +{resolvedInvite.inviteeBonus} 创作积分，好友也将获得 +{resolvedInvite.rewardPerInvite} 积分奖励。
+              </p>
+            </div>
+          </div>
         )}
 
         <p className="font-tabular text-[11px] font-semibold tracking-[0.1em] text-[var(--seal)]">
@@ -272,6 +363,7 @@ export function LoginView({
             role="tab"
             aria-selected={authTab === 'email'}
             onClick={() => {
+              userPickedTabRef.current = true;
               setAuthTab('email');
               setErrorMsg('');
               setCodeSentNotice('');
@@ -291,6 +383,7 @@ export function LoginView({
             role="tab"
             aria-selected={authTab === 'phone'}
             onClick={() => {
+              userPickedTabRef.current = true;
               setAuthTab('phone');
               setErrorMsg('');
               setCodeSentNotice('');
@@ -588,6 +681,38 @@ export function LoginView({
               />
             </div>
 
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label
+                  htmlFor="reg-invite-code"
+                  className="text-xs font-semibold text-[var(--ink)]"
+                >
+                  好友邀请码（选填）
+                </label>
+                {inviteChecking ? (
+                  <span className="text-[11px] text-[var(--muted)]">正在核验邀请码…</span>
+                ) : resolvedInvite?.valid ? (
+                  <span className="text-[11px] font-semibold text-[var(--green)]">
+                    有效 · 额外 +{resolvedInvite.inviteeBonus} 积分
+                  </span>
+                ) : resolvedInvite && !resolvedInvite.valid ? (
+                  <span className="text-[11px] text-[var(--seal)]">未找到该邀请码（可留空注册）</span>
+                ) : null}
+              </div>
+              <input
+                id="reg-invite-code"
+                type="text"
+                maxLength={16}
+                value={inviteCodeInput}
+                onChange={(e) => {
+                  setInviteCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+                  setErrorMsg('');
+                }}
+                placeholder="如有好友分享的邀请码，例如 DN8K4M2P"
+                className="font-tabular w-full rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3.5 py-2.5 text-base text-[var(--ink)] placeholder:text-[#9b9991] sm:text-sm"
+              />
+            </div>
+
             {errorMsg && (
               <p role="alert" className="text-xs font-medium text-[var(--seal)]">
                 {errorMsg}
@@ -601,9 +726,14 @@ export function LoginView({
             >
               {submitting
                 ? '正在注册账号…'
-                : publicSettings.defaultFreeCredits > 0
-                ? `注册账号并领取 ${publicSettings.defaultFreeCredits} 积分`
-                : '完成注册并进入画案'}
+                : (() => {
+                    const totalWelcome =
+                      publicSettings.defaultFreeCredits +
+                      (resolvedInvite?.valid ? resolvedInvite.inviteeBonus : 0);
+                    return totalWelcome > 0
+                      ? `注册账号并领取 ${totalWelcome} 积分`
+                      : '完成注册并进入画案';
+                  })()}
             </button>
           </form>
         )}

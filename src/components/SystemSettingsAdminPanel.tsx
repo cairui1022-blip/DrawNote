@@ -159,7 +159,23 @@ export function SystemSettingsAdminPanel({
           setAlipayOrders(ordersData.orders as PaymentOrderRecord[]);
         }
         if (ordersData.summary) {
-          setAlipaySummary(ordersData.summary);
+          const s = ordersData.summary as {
+            totalOrders?: number;
+            paidOrders?: number;
+            totalRevenueFen?: number;
+            totalRevenueYuan?: string;
+            totalCreditsSold?: number;
+            totalCreditsIssued?: number;
+          };
+          setAlipaySummary({
+            totalOrders: Number(s.totalOrders) || 0,
+            paidOrders: Number(s.paidOrders) || 0,
+            totalRevenueYuan:
+              typeof s.totalRevenueYuan === 'string'
+                ? s.totalRevenueYuan
+                : ((Number(s.totalRevenueFen) || 0) / 100).toFixed(2),
+            totalCreditsIssued: Number(s.totalCreditsIssued ?? s.totalCreditsSold) || 0,
+          });
         }
       }
     } catch {
@@ -808,9 +824,10 @@ export function SystemSettingsAdminPanel({
                       </button>
                     )}
                   </span>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
+                  <textarea
+                    rows={3}
+                    spellCheck={false}
+                    autoComplete="off"
                     value={alipayPrivateKeyInput}
                     onChange={(e) => {
                       setAlipayPrivateKeyInput(e.target.value);
@@ -821,9 +838,9 @@ export function SystemSettingsAdminPanel({
                         ? '将在保存后清空'
                         : settings?.hasAlipayPrivateKey
                         ? `已配置 (${settings.alipayPrivateKeyMasked})，留空不变`
-                        : '粘贴应用私钥（留空则保持演示模式）'
+                        : '粘贴应用私钥（支持多行 PEM 或纯 Base64，留空保持演示模式）'
                     }
-                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 font-mono text-xs text-[var(--ink)] outline-none focus:border-[#1677FF] focus:bg-white"
+                    className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs leading-relaxed text-[var(--ink)] outline-none focus:border-[#1677FF] focus:bg-white"
                   />
                 </label>
 
@@ -840,9 +857,10 @@ export function SystemSettingsAdminPanel({
                       </button>
                     )}
                   </span>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
+                  <textarea
+                    rows={3}
+                    spellCheck={false}
+                    autoComplete="off"
                     value={alipayPublicKeyInput}
                     onChange={(e) => {
                       setAlipayPublicKeyInput(e.target.value);
@@ -853,9 +871,9 @@ export function SystemSettingsAdminPanel({
                         ? '将在保存后清空'
                         : settings?.hasAlipayPublicKey
                         ? `已配置 (${settings.alipayPublicKeyMasked})，留空不变`
-                        : '粘贴支付宝公钥'
+                        : '粘贴支付宝公钥（支持多行 PEM 或纯 Base64）'
                     }
-                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 font-mono text-xs text-[var(--ink)] outline-none focus:border-[#1677FF] focus:bg-white"
+                    className="w-full resize-y rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs leading-relaxed text-[var(--ink)] outline-none focus:border-[#1677FF] focus:bg-white"
                   />
                 </label>
               </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
@@ -140,16 +140,28 @@ export function AlipayRechargeModal({
     };
   }, [open, initialPlanId]);
 
-  // If opened from an Alipay redirect return (?alipay_order=...), auto-sync that order
+  const onQuotaUpdatedRef = useRef(onQuotaUpdated);
+  const onOrderCompletedRef = useRef(onOrderCompleted);
+  onQuotaUpdatedRef.current = onQuotaUpdated;
+  onOrderCompletedRef.current = onOrderCompleted;
+  const autoSyncedOrderRef = useRef<string | null>(null);
+
+  const buildAuthHeaders = (json = false): Record<string, string> => ({
+    ...(json ? { 'Content-Type': 'application/json' } : {}),
+    ...(userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : {}),
+  });
+
+  // If opened from an Alipay redirect return (?alipay_order=...), auto-sync that order once
   useEffect(() => {
-    if (!open || !initialOrderNo || !userAuthToken) return;
+    if (!open || !initialOrderNo || (!session && !userAuthToken)) return;
+    if (autoSyncedOrderRef.current === initialOrderNo) return;
+    autoSyncedOrderRef.current = initialOrderNo;
     let cancelled = false;
     setSyncing(true);
     fetch(`/api/payments/orders/${encodeURIComponent(initialOrderNo)}/sync`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${userAuthToken}`,
-      },
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(false),
     })
       .then((res) => res.json().catch(() => ({})))
       .then((data) => {
@@ -159,9 +171,9 @@ export function AlipayRechargeModal({
           setActiveOrder(order);
           if (order.status === 'paid') {
             if (data.quota) {
-              onQuotaUpdated(data.quota as ServerUserQuota);
+              onQuotaUpdatedRef.current(data.quota as ServerUserQuota);
             }
-            onOrderCompleted?.(order);
+            onOrderCompletedRef.current?.(order);
             setPaidSuccessInfo({
               order,
               totalCredits: data.quota?.totalCredits,
@@ -178,7 +190,13 @@ export function AlipayRechargeModal({
     return () => {
       cancelled = true;
     };
-  }, [open, initialOrderNo, userAuthToken, onQuotaUpdated, onOrderCompleted]);
+  }, [open, initialOrderNo, session, userAuthToken]);
+
+  useEffect(() => {
+    if (!open) {
+      autoSyncedOrderRef.current = null;
+    }
+  }, [open]);
 
   if (!open) return null;
 
@@ -200,20 +218,19 @@ export function AlipayRechargeModal({
   };
 
   const handleCreateOrder = async () => {
-    if (!userAuthToken || !selectedPlan || creating) return;
+    if ((!session && !userAuthToken) || !selectedPlan || creating) return;
     setCreating(true);
     setErrorMsg('');
     try {
       const isMobile = window.innerWidth < 768;
       const res = await fetch('/api/payments/orders', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${userAuthToken}`,
-        },
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(true),
         body: JSON.stringify({
           planId: selectedPlan.id,
           channel: isMobile ? 'wap' : 'pc',
+          isMobile,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -238,7 +255,7 @@ export function AlipayRechargeModal({
   };
 
   const handleDemoComplete = async () => {
-    if (!userAuthToken || !activeOrder || completing) return;
+    if ((!session && !userAuthToken) || !activeOrder || completing) return;
     setCompleting(true);
     setErrorMsg('');
     try {
@@ -246,9 +263,8 @@ export function AlipayRechargeModal({
         `/api/payments/orders/${encodeURIComponent(activeOrder.orderNo)}/demo-complete`,
         {
           method: 'POST',
-          headers: {
-            Authorization: `Bearer ${userAuthToken}`,
-          },
+          credentials: 'same-origin',
+          headers: buildAuthHeaders(false),
         }
       );
       const data = await res.json().catch(() => ({}));
@@ -274,7 +290,7 @@ export function AlipayRechargeModal({
   };
 
   const handleSyncOrderStatus = async () => {
-    if (!userAuthToken || !activeOrder || syncing) return;
+    if ((!session && !userAuthToken) || !activeOrder || syncing) return;
     setSyncing(true);
     setErrorMsg('');
     try {
@@ -282,9 +298,8 @@ export function AlipayRechargeModal({
         `/api/payments/orders/${encodeURIComponent(activeOrder.orderNo)}/sync`,
         {
           method: 'POST',
-          headers: {
-            Authorization: `Bearer ${userAuthToken}`,
-          },
+          credentials: 'same-origin',
+          headers: buildAuthHeaders(false),
         }
       );
       const data = await res.json().catch(() => ({}));
@@ -364,15 +379,15 @@ export function AlipayRechargeModal({
         </div>
 
         <div className="p-6">
-          {/* Missing Bearer Token Guard (e.g. after browser page reload) */}
-          {!userAuthToken ? (
+          {/* Unauthenticated Guard */}
+          {!session && !userAuthToken ? (
             <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] p-6 text-center">
               <Lock className="mx-auto h-7 w-7 text-[var(--seal)]" aria-hidden="true" />
               <h3 className="mt-3 text-base font-bold text-[var(--ink)]">
-                为保障资金安全，请先验证账号登录
+                为保障资金安全，请先登录您的账号
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
-                刷新页面后安全会话凭证会自动重置。请使用邮箱或手机号密码重新登录，即可使用支付宝充值并实时到账积分。
+                登录邮箱或手机号账号后，即可使用支付宝充值创作积分并自动同步到账记录。
               </p>
               <div className="mt-5 flex items-center justify-center gap-3">
                 <button

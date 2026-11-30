@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -169,17 +169,35 @@ export function SkillAdminView({
     [skills, selectedId, filteredSkills]
   );
 
+  const loadedSkillIdRef = useRef<string | null>(null);
+  const isDirtyRef = useRef(false);
+
   useEffect(() => {
-    if (selectedSkill) {
-      setFormState({
-        ...selectedSkill,
-        recommendedKinds: [...selectedSkill.recommendedKinds],
-        palettePreview: [...selectedSkill.palettePreview] as [string, string, string],
-        sceneOverrides: selectedSkill.sceneOverrides ? { ...selectedSkill.sceneOverrides } : {},
-      });
-      setActiveOverrideScene(selectedSkill.recommendedKinds[0] ?? 'social-card');
-      setIsDirty(false);
+    if (!selectedSkill) return;
+    const isSameSkill = loadedSkillIdRef.current === selectedSkill.id;
+    if (isSameSkill && isDirtyRef.current) {
+      setFormState((prev) =>
+        prev && prev.id === selectedSkill.id
+          ? {
+              ...prev,
+              enabled: selectedSkill.enabled,
+              featured: selectedSkill.featured,
+              updatedAt: selectedSkill.updatedAt,
+            }
+          : prev
+      );
+      return;
     }
+    loadedSkillIdRef.current = selectedSkill.id;
+    setFormState({
+      ...selectedSkill,
+      recommendedKinds: [...selectedSkill.recommendedKinds],
+      palettePreview: [...selectedSkill.palettePreview] as [string, string, string],
+      sceneOverrides: selectedSkill.sceneOverrides ? { ...selectedSkill.sceneOverrides } : {},
+    });
+    setActiveOverrideScene(selectedSkill.recommendedKinds[0] ?? 'social-card');
+    isDirtyRef.current = false;
+    setIsDirty(false);
   }, [selectedSkill?.id, selectedSkill?.updatedAt, selectedSkill?.enabled, selectedSkill?.featured]);
 
   const showToast = (ok: boolean, text: string) => {
@@ -202,6 +220,7 @@ export function SkillAdminView({
 
   const patchForm = <K extends keyof StyleItem>(key: K, value: StyleItem[K]) => {
     setFormState((prev) => (prev ? { ...prev, [key]: value } : prev));
+    isDirtyRef.current = true;
     setIsDirty(true);
   };
 
@@ -216,6 +235,7 @@ export function SkillAdminView({
       }
       return { ...prev, sceneOverrides: nextOverrides };
     });
+    isDirtyRef.current = true;
     setIsDirty(true);
   };
 
@@ -276,8 +296,9 @@ export function SkillAdminView({
         showToast(false, data.message || '保存配置失败。');
         return;
       }
-      onSkillsUpdated(data.skills);
+      isDirtyRef.current = false;
       setIsDirty(false);
+      onSkillsUpdated(data.skills);
       showToast(true, `已保存「${formState.title}」Skill 配置，工作台与提示词引擎已即时生效。`);
     } catch {
       showToast(false, '网络请求失败，请稍后重试。');
@@ -414,6 +435,8 @@ export function SkillAdminView({
         showToast(false, '重置失败，请重试。');
         return;
       }
+      isDirtyRef.current = false;
+      setIsDirty(false);
       onSkillsUpdated(data.skills);
       setSelectedId(data.skills[0]?.id ?? 'FA-001');
       showToast(true, `已恢复全部 ${DEFAULT_STYLES.length} 个默认内置风格 Skill 配置（handraw-style 372 + gemskills 170）。`);

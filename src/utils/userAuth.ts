@@ -137,11 +137,30 @@ export class UserAuthManager {
 
   constructor(storePath: string, envSigningSecret?: string) {
     this.storePath = storePath;
-    this.signingSecret =
-      envSigningSecret && envSigningSecret.trim().length >= 16
-        ? Buffer.from(envSigningSecret.trim(), 'utf8')
-        : crypto.randomBytes(32);
+    if (envSigningSecret && envSigningSecret.trim().length >= 16) {
+      this.signingSecret = Buffer.from(envSigningSecret.trim(), 'utf8');
+    } else {
+      this.signingSecret = this.loadOrCreateSigningSecret();
+    }
     this.accounts = this.loadFromDisk();
+  }
+
+  private loadOrCreateSigningSecret(): Buffer {
+    const secretPath = path.join(path.dirname(this.storePath), 'user-auth-secret.key');
+    try {
+      if (fs.existsSync(secretPath)) {
+        const existing = fs.readFileSync(secretPath, 'utf-8').trim();
+        if (existing.length >= 32) {
+          return Buffer.from(existing, 'utf8');
+        }
+      }
+      const generated = crypto.randomBytes(32).toString('hex');
+      fs.mkdirSync(path.dirname(secretPath), { recursive: true });
+      fs.writeFileSync(secretPath, generated, { encoding: 'utf-8', mode: 0o600 });
+      return Buffer.from(generated, 'utf8');
+    } catch {
+      return crypto.randomBytes(32);
+    }
   }
 
   private loadFromDisk(): Record<string, StoredUserAccount> {
@@ -626,6 +645,13 @@ export class UserAuthManager {
       email: check.normalized,
       expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
     };
+  }
+
+  clearVerificationCode(params: { email: string; purpose: VerificationPurpose }): void {
+    const check = validateEmailAddress(params.email);
+    if (!check.ok) return;
+    const key = `${check.normalized}:${params.purpose}`;
+    this.otpStore.delete(key);
   }
 
   verifyVerificationCode(params: {

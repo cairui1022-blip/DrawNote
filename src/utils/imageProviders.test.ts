@@ -159,6 +159,12 @@ test('5-credit per-user quota enforces limit, supports refund on failure, and pr
   }
   const redeemDup = redeemCodeOnQuota(quota, 'hr-2026-draw');
   assert.equal(redeemDup.ok, false);
+
+  // Arbitrary forged HR-XXXX-XXXX codes must be rejected
+  const redeemForged = redeemCodeOnQuota(quota, 'HR-0001-0001');
+  assert.equal(redeemForged.ok, false);
+  const redeemForged2 = redeemCodeOnQuota(quota, 'HR-ABCD-9999');
+  assert.equal(redeemForged2.ok, false);
 });
 
 test('reserveCredits and refundCredits handle batch counts (2-4) and partial refunds accurately', () => {

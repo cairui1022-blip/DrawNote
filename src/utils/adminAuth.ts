@@ -7,6 +7,7 @@ export interface StoredAdminRecord {
   salt: string;
   passwordHash: string;
   createdAt: string;
+  tokenVersion?: number;
 }
 
 export interface AdminTokenPayload {
@@ -14,6 +15,7 @@ export interface AdminTokenPayload {
   role: 'admin';
   jti: string;
   exp: number;
+  ver?: number;
 }
 
 const SCRYPT_KEYLEN = 64;
@@ -70,11 +72,32 @@ export class AdminAuthManager {
 
   constructor(storePath: string, envSigningSecret?: string) {
     this.storePath = storePath;
-    this.signingSecret =
-      envSigningSecret && envSigningSecret.trim().length >= 16
-        ? Buffer.from(envSigningSecret.trim(), 'utf8')
-        : crypto.randomBytes(32);
+    this.signingSecret = this.loadOrCreateSigningSecret(envSigningSecret);
     this.storedRecord = this.loadFromDisk();
+  }
+
+  private loadOrCreateSigningSecret(envSigningSecret?: string): Buffer {
+    if (envSigningSecret && envSigningSecret.trim().length >= 16) {
+      return Buffer.from(envSigningSecret.trim(), 'utf8');
+    }
+    const secretPath = path.join(path.dirname(this.storePath), 'admin-auth-secret.key');
+    try {
+      if (fs.existsSync(secretPath)) {
+        const existing = fs.readFileSync(secretPath, 'utf-8').trim();
+        if (existing.length >= 32) {
+          return Buffer.from(existing, 'utf8');
+        }
+      }
+      const dir = path.dirname(secretPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const generated = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(secretPath, generated, { encoding: 'utf-8', mode: 0o600 });
+      return Buffer.from(generated, 'utf8');
+    } catch {
+      return crypto.randomBytes(32);
+    }
   }
 
   private getEnvPasscode(): string {
@@ -99,6 +122,12 @@ export class AdminAuthManager {
           salt: raw.salt,
           passwordHash: raw.passwordHash,
           createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+          tokenVersion:
+            typeof raw.tokenVersion === 'number' &&
+            Number.isFinite(raw.tokenVersion) &&
+            raw.tokenVersion >= 1
+              ? Math.floor(raw.tokenVersion)
+              : 1,
         };
       }
       return null;
@@ -171,6 +200,7 @@ export class AdminAuthManager {
       salt,
       passwordHash,
       createdAt: new Date().toISOString(),
+      tokenVersion: 1,
     });
     const token = this.issueToken(validation.cleanUsername);
     return { ok: true, token, username: validation.cleanUsername };
@@ -222,11 +252,13 @@ export class AdminAuthManager {
   }
 
   issueToken(username: string): string {
+    const useStoredVersion = this.getEnvPasscode().length === 0 && this.storedRecord;
     const payload: AdminTokenPayload = {
       sub: username,
       role: 'admin',
       jti: crypto.randomBytes(12).toString('hex'),
       exp: Date.now() + TOKEN_TTL_MS,
+      ...(useStoredVersion ? { ver: this.storedRecord?.tokenVersion ?? 1 } : {}),
     };
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const sig = crypto
@@ -261,6 +293,11 @@ export class AdminAuthManager {
       }
       if (Date.now() > payload.exp) return null;
       if (this.revokedJtis.has(payload.jti)) return null;
+      if (this.getEnvPasscode().length === 0 && this.storedRecord) {
+        const expectedVer = this.storedRecord.tokenVersion ?? 1;
+        const tokenVer = typeof payload.ver === 'number' ? payload.ver : 1;
+        if (tokenVer !== expectedVer) return null;
+      }
       return payload as AdminTokenPayload;
     } catch {
       return null;
@@ -304,10 +341,12 @@ export class AdminAuthManager {
       return { ok: false, status: 400, error: '新管理员密码长度需在 8–72 位之间。' };
     }
     const { salt, passwordHash } = hashAdminPassword(newPassword);
+    const nextVersion = (this.storedRecord.tokenVersion ?? 1) + 1;
     this.saveToDisk({
       ...this.storedRecord,
       salt,
       passwordHash,
+      tokenVersion: nextVersion,
     });
     return {
       ok: true,

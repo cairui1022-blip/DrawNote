@@ -7,7 +7,10 @@ import {
   buildAlipayCheckoutUrl,
   buildAlipaySignContent,
   createPaymentOrderRecord,
+  formatAlipayTimestamp,
+  formatPemKey,
   getCreditPlanById,
+  resolvePublicAppOrigin,
   signAlipayParamsRsa2,
   validateAlipayGatewayUrl,
   verifyAlipaySignatureRsa2,
@@ -182,3 +185,106 @@ test('applyPaidOrderToQuota issues credits atomically, enforces amount match, an
   assert.equal(replay.nextQuota.totalCredits, 125);
   assert.equal(replay.nextQuota.creditLogs.length, 1);
 });
+
+test('formatAlipayTimestamp always formats in China Standard Time (GMT+8)', () => {
+  // 2026-11-30T16:05:09Z -> 2026-12-01 00:05:09 in GMT+8
+  const rollover = new Date('2026-11-30T16:05:09.000Z');
+  assert.equal(formatAlipayTimestamp(rollover), '2026-12-01 00:05:09');
+
+  const midday = new Date('2026-06-15T04:30:45.000Z');
+  assert.equal(formatAlipayTimestamp(midday), '2026-06-15 12:30:45');
+});
+
+test('formatPemKey handles single-line flattened PKCS#8 and PKCS#1 PEM keys pasted without newlines', () => {
+  const pkcs8Pair = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const pkcs1Pair = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+  });
+
+  const flattenedPkcs8Private = pkcs8Pair.privateKey.replace(/\r?\n/g, '');
+  const spacedPkcs8Public = pkcs8Pair.publicKey.replace(/\r?\n/g, ' ');
+  const flattenedPkcs1Private = pkcs1Pair.privateKey.replace(/\r?\n/g, '');
+
+  assert.ok(formatPemKey(flattenedPkcs8Private, 'PRIVATE').includes('\n'));
+  assert.ok(formatPemKey(flattenedPkcs1Private, 'PRIVATE').startsWith('-----BEGIN RSA PRIVATE KEY-----\n'));
+
+  const params: Record<string, string> = {
+    app_id: '2021000123456789',
+    out_trade_no: 'DN202611300001PEM',
+    total_amount: '9.90',
+    trade_status: 'TRADE_SUCCESS',
+    sign_type: 'RSA2',
+  };
+
+  // Sign with flattened PKCS#8 key
+  const reqSig = signAlipayParamsRsa2(params, flattenedPkcs8Private);
+  assert.ok(reqSig.length > 40);
+
+  // Sign with flattened PKCS#1 RSA key
+  const reqSigPkcs1 = signAlipayParamsRsa2(params, flattenedPkcs1Private);
+  assert.ok(reqSigPkcs1.length > 40);
+
+  // Verify notify signature using flattened single-line public key with spaces
+  const notifyContent = buildAlipaySignContent(params, { excludeSignType: true });
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(notifyContent, 'utf8');
+  signer.end();
+  const notifySign = signer.sign(formatPemKey(flattenedPkcs8Private, 'PRIVATE'), 'base64');
+
+  assert.equal(
+    verifyAlipaySignatureRsa2({ ...params, sign: notifySign }, spacedPkcs8Public),
+    true
+  );
+});
+
+test('resolvePublicAppOrigin prefers APP_URL and safely falls back to proxy/host headers', () => {
+  assert.equal(
+    resolvePublicAppOrigin({
+      envAppUrl: 'https://studio.example.com/subpath/',
+      forwardedProto: 'http',
+      forwardedHost: 'ignored.local',
+    }),
+    'https://studio.example.com'
+  );
+
+  assert.equal(
+    resolvePublicAppOrigin({
+      forwardedProto: 'https, http',
+      forwardedHost: 'drawnote.run.app, proxy.internal',
+      host: '127.0.0.1:3000',
+      reqProtocol: 'http',
+    }),
+    'https://drawnote.run.app'
+  );
+
+  assert.equal(
+    resolvePublicAppOrigin({
+      host: 'localhost:3000',
+      reqProtocol: 'http',
+    }),
+    'http://localhost:3000'
+  );
+
+  // Rejects malformed / header-injection host values
+  assert.equal(
+    resolvePublicAppOrigin({
+      forwardedProto: 'https',
+      forwardedHost: 'evil.com/path?x=1',
+    }),
+    ''
+  );
+  assert.equal(
+    resolvePublicAppOrigin({
+      forwardedProto: 'javascript',
+      forwardedHost: 'user@evil.com',
+    }),
+    ''
+  );
+});
+

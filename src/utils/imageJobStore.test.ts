@@ -76,3 +76,32 @@ test('ImageJobStore records failures with refund metadata and prunes expired job
   // Expired after ttlMs
   assert.equal(store.getJob(created.jobId, 'username:alice', 20_000), null);
 });
+
+test('ImageJobStore cancelJob enforces ownership and prevents cancelled jobs from completing', () => {
+  const store = new ImageJobStore({ ttlMs: 60_000 });
+  const created = store.createJob({
+    accountKey: 'email:alice@example.com',
+    totalCount: 4,
+    modelLabel: '通义千问 Qwen 生图',
+    ratio: '3:4',
+    textMode: 'ai-title',
+    nowMs: 1_000,
+  });
+
+  // Wrong account cannot cancel
+  assert.equal(store.cancelJob(created.jobId, 'email:bob@example.com', 1_500), null);
+  assert.equal(store.isCancelled(created.jobId), false);
+
+  // Owner cancels cleanly
+  const cancelled = store.cancelJob(created.jobId, 'email:alice@example.com', 2_000);
+  assert.ok(cancelled);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(store.isCancelled(created.jobId), true);
+
+  // Subsequent progress/complete updates are ignored
+  assert.equal(
+    store.updateProgress(created.jobId, { stage: 'generating', stageText: 'late' }, 2_500),
+    null
+  );
+  assert.equal(store.completeJob(created.jobId, { count: 4 }, undefined, 3_000), null);
+});

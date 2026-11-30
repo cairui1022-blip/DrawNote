@@ -526,6 +526,39 @@ export interface SystemSettingsUpdateInput {
   clearAlipayPublicKey?: boolean;
 }
 
+export interface ReferralSummary {
+  inviteCode: string;
+  rewardPerInvite: number;
+  inviteeBonus: number;
+  maxRewardedInvitees: number;
+  totalInvited: number;
+  rewardedCount: number;
+  remainingRewardSlots: number;
+  totalCreditsEarned: number;
+  invitedBy: {
+    inviterDisplayName: string;
+    inviteCode: string;
+    bonusCredits: number;
+    createdAt: string;
+  } | null;
+  records: Array<{
+    id: string;
+    inviteeDisplayName: string;
+    inviterRewardCredits: number;
+    createdAt: string;
+  }>;
+}
+
+export interface ReferralPublicInfo {
+  valid: boolean;
+  inviteCode: string;
+  inviterName: string;
+  rewardPerInvite: number;
+  inviteeBonus: number;
+  maxRewardedInvitees: number;
+  inviterHasSlots: boolean;
+}
+
 
 
 
