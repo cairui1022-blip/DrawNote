@@ -72,11 +72,13 @@ export function VisualPickerModal({
   const activeTag =
     UNIFIED_STYLE_TAGS.find((t) => t.id === styleTagId) ?? UNIFIED_STYLE_TAGS[0];
 
+  const effectiveSelectedId = slot === 'color' ? draftPrimaryColorId : selectedId;
+
   const locateCurrentSelection = () => {
     if (!slot) return null;
     return locateSelectedPickerPosition({
       slot,
-      selectedId,
+      selectedId: effectiveSelectedId,
       kind,
       styles: activeStyles,
       layouts: LAYOUTS,
@@ -814,7 +816,7 @@ export function VisualPickerModal({
           </div>
 
           <div className="flex items-center gap-2">
-            {selectedId && (
+            {effectiveSelectedId && (
               <button
                 type="button"
                 onClick={() => {
@@ -836,7 +838,7 @@ export function VisualPickerModal({
                 }}
                 className="cursor-pointer whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs font-medium text-[var(--ink-soft)] transition-colors hover:border-[var(--seal)] hover:text-[var(--seal)]"
               >
-                定位到已选 ({selectedId})
+                定位到已选 ({effectiveSelectedId})
               </button>
             )}
             {slot === 'color' && (

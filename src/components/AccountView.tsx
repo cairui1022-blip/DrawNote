@@ -55,6 +55,7 @@ interface AccountViewProps {
   onResumePendingOrder?: (orderNo: string) => void;
   ordersRefreshKey?: number;
   onReturnWorkbench: () => void;
+  onSessionExpired?: (reason?: string) => void;
   onLogout: () => void;
 }
 
@@ -84,6 +85,7 @@ export function AccountView({
   onResumePendingOrder,
   ordersRefreshKey = 0,
   onReturnWorkbench,
+  onSessionExpired,
   onLogout,
 }: AccountViewProps) {
   const [taskFilter, setTaskFilter] = useState<'all' | 'prompt' | 'image'>('all');
@@ -154,7 +156,15 @@ export function AccountView({
       credentials: 'same-origin',
       headers: userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : undefined,
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        if (res.status === 401) {
+          if (!cancelled) {
+            onSessionExpired?.('登录状态已失效，请重新登录后查看订单记录。');
+          }
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
       .then((data) => {
         if (!cancelled && data && Array.isArray(data.orders)) {
           setPaymentOrders(data.orders as PaymentOrderRecord[]);
@@ -183,7 +193,15 @@ export function AccountView({
       cache: 'no-store',
       headers: userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : undefined,
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        if (res.status === 401) {
+          if (!cancelled) {
+            onSessionExpired?.('登录状态已失效，请重新登录后查看邀请记录。');
+          }
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
       .then((data) => {
         if (!cancelled && data?.ok && data.summary) {
           setReferralSummary(data.summary as ReferralSummary);
@@ -226,6 +244,10 @@ export function AccountView({
           newPassword: nextPassword,
         }),
       });
+      if (res.status === 401) {
+        onSessionExpired?.('登录状态已失效，请重新登录后修改密码。');
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
         setPwFeedback({ ok: false, message: data.message || '修改密码失败。' });
@@ -329,6 +351,10 @@ export function AccountView({
         credentials: 'same-origin',
         headers: userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : undefined,
       });
+      if (res.status === 401) {
+        onSessionExpired?.('登录状态已失效，请重新登录后查询订单状态。');
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
         setOrderSyncFeedback({

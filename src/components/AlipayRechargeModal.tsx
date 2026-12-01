@@ -73,7 +73,7 @@ interface AlipayRechargeModalProps {
   onClose: () => void;
   onQuotaUpdated: (quota: ServerUserQuota) => void;
   onOrderCompleted?: (order: PaymentOrderRecord) => void;
-  onRequireLogin: () => void;
+  onRequireLogin: (reason?: string) => void;
 }
 
 function isSafeAlipayUrl(url?: string): boolean {
@@ -165,9 +165,15 @@ export function AlipayRechargeModal({
       headers: buildAuthHeaders(false),
     })
       .then(async (res) => {
-        if (res.status === 401 && !userAuthToken) {
-          // Session token from /api/auth/me may still be hydrating; allow retry once userAuthToken arrives
-          autoSyncedOrderRef.current = null;
+        if (res.status === 401) {
+          if (!userAuthToken) {
+            // Session token from /api/auth/me may still be hydrating; allow retry once userAuthToken arrives
+            autoSyncedOrderRef.current = null;
+            return null;
+          }
+          if (!cancelled) {
+            onRequireLogin('登录凭证已过期，请重新登录后核验订单状态。');
+          }
           return null;
         }
         const data = await res.json().catch(() => ({}));
@@ -264,7 +270,8 @@ export function AlipayRechargeModal({
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401) {
-        setErrorMsg('登录凭证已过期，请重新验证登录后发起支付。');
+        handleClose();
+        onRequireLogin('登录凭证已过期，请重新登录后发起支付。');
         return;
       }
       if (!res.ok || !data.ok || !data.order) {
@@ -296,6 +303,11 @@ export function AlipayRechargeModal({
           headers: buildAuthHeaders(false),
         }
       );
+      if (res.status === 401) {
+        handleClose();
+        onRequireLogin('登录凭证已过期，请重新登录后确认订单。');
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
         setErrorMsg(data.message || '支付确认失败，请稍后重试。');
@@ -331,6 +343,11 @@ export function AlipayRechargeModal({
           headers: buildAuthHeaders(false),
         }
       );
+      if (res.status === 401) {
+        handleClose();
+        onRequireLogin('登录凭证已过期，请重新登录后查询到账状态。');
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
         setErrorMsg(data.message || '未能查询到账状态，请稍后再试。');

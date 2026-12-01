@@ -265,6 +265,18 @@ export default function App() {
     return loadJson<string[]>('recentStyles', DEFAULT_RECENT_STYLE_IDS);
   });
 
+  const resetAuthToGuestState = () => {
+    workspaceHydratedForRef.current = null;
+    setUserAuthToken(null);
+    setSession(null);
+    setHistory(loadJson<PromptHistoryRecord[]>('history', []));
+    setTemplates(loadJson<UserTemplate[]>('templates', []));
+    setFavoriteStyleIds(loadJson<string[]>('favoriteStyles', DEFAULT_FAVORITE_STYLE_IDS));
+    setRecentStyleIds(loadJson<string[]>('recentStyles', DEFAULT_RECENT_STYLE_IDS));
+    setLastPrompt(null);
+    setLastGeneratedImage(null);
+  };
+
   // Sync live style overrides, active image models, and HttpOnly auth session on mount
   useEffect(() => {
     let cancelled = false;
@@ -360,8 +372,7 @@ export default function App() {
       .then((data) => {
         if (cancelled || !data) return;
         if (!data.authenticated || !data.user) {
-          setUserAuthToken(null);
-          setSession(null);
+          resetAuthToGuestState();
           if (capturedInviteFromUrl) {
             setRoute('login');
           }
@@ -452,15 +463,18 @@ export default function App() {
       .then(async (res) => {
         if (res.status === 401) {
           if (!cancelled) {
-            setSession(null);
-            setUserAuthToken(null);
+            resetAuthToGuestState();
+            setRechargeModalOpen(false);
+            setRechargeOrderNo(null);
+            setRoute((prev) => (prev === 'account' ? 'login' : prev));
           }
           return null;
         }
         if (res.status === 403) {
           if (!cancelled) {
-            setSession(null);
-            setUserAuthToken(null);
+            resetAuthToGuestState();
+            setRechargeModalOpen(false);
+            setRechargeOrderNo(null);
             setRoute('login');
             showToast('该账号已被管理员停用，请切换其他账号登录。', 'info');
           }
@@ -905,6 +919,16 @@ export default function App() {
     );
   };
 
+  const handleSessionExpired = (reason?: string) => {
+    resetAuthToGuestState();
+    setRechargeModalOpen(false);
+    setRechargeOrderNo(null);
+    setLoginReason(reason ?? '登录状态已失效，请重新登录。');
+    setPreviousRoute(route === 'account' ? 'workbench' : route);
+    setRoute('login');
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
   const handleLogout = () => {
     fetch('/api/auth/logout', {
       method: 'POST',
@@ -913,15 +937,7 @@ export default function App() {
     }).catch(() => {
       // Ignore network errors on logout
     });
-    workspaceHydratedForRef.current = null;
-    setUserAuthToken(null);
-    setSession(null);
-    setHistory([]);
-    setTemplates([]);
-    setFavoriteStyleIds(['FA-001', 'FB-001', 'GS-studio-ghibli', 'GS-botanical-illustration']);
-    setRecentStyleIds(['FA-001']);
-    setLastPrompt(null);
-    setLastGeneratedImage(null);
+    resetAuthToGuestState();
     setRoute('landing');
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   };
@@ -979,6 +995,7 @@ export default function App() {
         body: JSON.stringify({ code }),
       });
       if (res.status === 401) {
+        handleSessionExpired('登录状态已失效，请重新登录后再兑换积分。');
         return { ok: false, message: '登录状态已失效，请重新登录后再兑换积分。' };
       }
       const data = await res.json();
@@ -1096,6 +1113,9 @@ export default function App() {
             session={session}
             userAuthToken={userAuthToken}
             onRequireLogin={(reason) => {
+              if (session) {
+                resetAuthToGuestState();
+              }
               setLoginReason(reason ?? '登录后即可解锁站内生图与云端同步，当前画案参数已为你保留。');
               setPreviousRoute('workbench');
               setRoute('login');
@@ -1194,6 +1214,7 @@ export default function App() {
               onResumePendingOrder={handleResumePendingOrder}
               ordersRefreshKey={ordersRefreshKey}
               onReturnWorkbench={() => handleNavigate('workbench')}
+              onSessionExpired={handleSessionExpired}
               onLogout={handleLogout}
             />
           </Suspense>
@@ -1233,7 +1254,15 @@ export default function App() {
               setOrdersRefreshKey((prev) => prev + 1);
               showToast(`支付宝支付成功，+${order.credits} 积分已到账`);
             }}
-            onRequireLogin={() => {
+            onRequireLogin={(reason) => {
+              if (session) {
+                resetAuthToGuestState();
+              }
+              setRechargeModalOpen(false);
+              setRechargeOrderNo(null);
+              if (reason) {
+                setLoginReason(reason);
+              }
               setRoute('login');
               window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
             }}

@@ -183,9 +183,12 @@ export function WorkbenchView({
   } | null>(null);
   const [cancellingJob, setCancellingJob] = useState(false);
   const [regeneratingFrameIndex, setRegeneratingFrameIndex] = useState<number | null>(null);
+  const isBusy = isGenerating || regeneratingFrameIndex !== null;
   const activeJobCancelledRef = useRef(false);
   const [copied, setCopied] = useState(false);
   const [activePromptItemIndex, setActivePromptItemIndex] = useState(0);
+  const isInlinePromptEditRef = useRef(false);
+  const nextVersionNumberRef = useRef(lastPrompt ? 2 : 1);
   const isMountedRef = useRef(true);
   useEffect(() => {
     isMountedRef.current = true;
@@ -282,7 +285,11 @@ export function WorkbenchView({
   useEffect(() => {
     if (lastPrompt) {
       setFormat(lastPrompt.format);
-      setActivePromptItemIndex(0);
+      if (isInlinePromptEditRef.current) {
+        isInlinePromptEditRef.current = false;
+      } else {
+        setActivePromptItemIndex(0);
+      }
     }
   }, [lastPrompt]);
 
@@ -308,16 +315,15 @@ export function WorkbenchView({
     availableImageModels.find((m) => m.id === selectedModelId) ?? availableImageModels[0] ?? null;
 
   const appendSessionVersion = (entry: Omit<SessionVersion, 'id' | 'label'>) => {
-    setSessionVersions((prev) => {
-      const nextNum = prev.length + 1;
-      const newVer: SessionVersion = {
-        ...entry,
-        id: `v_${Date.now()}_${nextNum}`,
-        label: `v${nextNum}`,
-      };
-      setActiveVersionId(newVer.id);
-      return [...prev, newVer].slice(-6);
-    });
+    const nextNum = nextVersionNumberRef.current;
+    nextVersionNumberRef.current += 1;
+    const newVer: SessionVersion = {
+      ...entry,
+      id: `v_${Date.now()}_${nextNum}`,
+      label: `v${nextNum}`,
+    };
+    setActiveVersionId(newVer.id);
+    setSessionVersions((prev) => [...prev, newVer].slice(-6));
   };
 
   const handlePurposeChange = (kind: PurposeKind) => {
@@ -428,6 +434,7 @@ export function WorkbenchView({
   };
 
   const runPromptGeneration = async (targetFormat: PromptFormat) => {
+    if (isBusy) return;
     if (!draft.topic.trim()) {
       setErrorBanner({ message: '请先在左侧写下你想画的主题内容，或点击右侧灵感示例一键填充。' });
       return;
@@ -724,6 +731,7 @@ export function WorkbenchView({
   };
 
   const runImageGeneration = async () => {
+    if (isBusy) return;
     if (!session) {
       onRequireLogin?.('登录后即可使用站内 AI 直接生图（新账号自带初始生图积分），当前画案参数已为你保留。');
       return;
@@ -1085,6 +1093,7 @@ export function WorkbenchView({
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusy) return;
     if (session && availableImageModels.length > 0 && totalCredits >= resolvedCount) {
       runImageGeneration();
       return;
@@ -1280,7 +1289,7 @@ export function WorkbenchView({
                   if (errorBanner) setErrorBanner(null);
                 }}
                 onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isGenerating) {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isBusy) {
                     e.preventDefault();
                     if (availableImageModels.length > 0 && totalCredits >= resolvedCount) {
                       runImageGeneration();
@@ -1804,7 +1813,7 @@ export function WorkbenchView({
               <button
                 type="button"
                 onClick={() => runPromptGeneration(format)}
-                disabled={isGenerating}
+                disabled={isBusy}
                 className="flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--ink)] bg-[var(--paper)] px-3 py-2.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--ink)] hover:text-[#fbf9f4] disabled:cursor-not-allowed disabled:opacity-55 sm:text-[13px]"
               >
                 {generatingKind === 'prompt' ? (
@@ -1824,7 +1833,7 @@ export function WorkbenchView({
                 type="button"
                 onClick={runImageGeneration}
                 disabled={
-                  isGenerating ||
+                  isBusy ||
                   availableImageModels.length === 0 ||
                   (Boolean(session) && totalCredits < resolvedCount)
                 }
@@ -2225,6 +2234,7 @@ export function WorkbenchView({
                 value={currentDisplayedPromptText}
                 onChange={(e) => {
                   const nextVal = e.target.value;
+                  isInlinePromptEditRef.current = true;
                   if (activePromptItems.length > 1) {
                     const nextItems = activePromptItems.map((item, idx) =>
                       idx === safePromptItemIndex ? { ...item, text: nextVal } : item
@@ -2282,7 +2292,7 @@ export function WorkbenchView({
                   <button
                     type="button"
                     onClick={() => runPromptGeneration(format)}
-                    disabled={isGenerating}
+                    disabled={isBusy}
                     className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
                   >
                     <RefreshCw
