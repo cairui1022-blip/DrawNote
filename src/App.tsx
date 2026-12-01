@@ -230,14 +230,23 @@ export default function App() {
     () => loadJson<GeneratedImageArtifact | null>('lastGeneratedImage', null)
   );
 
-  const [favoriteStyleIds, setFavoriteStyleIds] = useState<string[]>(() =>
-    loadJson<string[]>('favoriteStyles', [
-      'FA-001',
-      'FB-001',
-      'GS-studio-ghibli',
-      'GS-botanical-illustration',
-    ])
-  );
+  const DEFAULT_FAVORITE_STYLE_IDS = [
+    'FA-001',
+    'FB-001',
+    'GS-studio-ghibli',
+    'GS-botanical-illustration',
+  ];
+  const DEFAULT_RECENT_STYLE_IDS = ['FA-001'];
+
+  const [favoriteStyleIds, setFavoriteStyleIds] = useState<string[]>(() => {
+    const active = normalizeLegacySession(loadJson<Partial<UserSession> | null>('session', null));
+    if (active) {
+      const perAccount = loadJson<string[] | null>(`favoriteStyles_${active.accountKey}`, null);
+      if (perAccount) return perAccount;
+      return DEFAULT_FAVORITE_STYLE_IDS;
+    }
+    return loadJson<string[]>('favoriteStyles', DEFAULT_FAVORITE_STYLE_IDS);
+  });
   const [templates, setTemplates] = useState<UserTemplate[]>(() => {
     const active = normalizeLegacySession(loadJson<Partial<UserSession> | null>('session', null));
     if (active) {
@@ -246,9 +255,15 @@ export default function App() {
     }
     return loadJson<UserTemplate[]>('templates', []);
   });
-  const [recentStyleIds, setRecentStyleIds] = useState<string[]>(() =>
-    loadJson<string[]>('recentStyles', ['FA-001'])
-  );
+  const [recentStyleIds, setRecentStyleIds] = useState<string[]>(() => {
+    const active = normalizeLegacySession(loadJson<Partial<UserSession> | null>('session', null));
+    if (active) {
+      const perAccount = loadJson<string[] | null>(`recentStyles_${active.accountKey}`, null);
+      if (perAccount) return perAccount;
+      return DEFAULT_RECENT_STYLE_IDS;
+    }
+    return loadJson<string[]>('recentStyles', DEFAULT_RECENT_STYLE_IDS);
+  });
 
   // Sync live style overrides, active image models, and HttpOnly auth session on mount
   useEffect(() => {
@@ -363,6 +378,20 @@ export default function App() {
         if (typeof data.token === 'string' && data.token) {
           setUserAuthToken(data.token);
         }
+        const prevCachedSession = normalizeLegacySession(
+          loadJson<Partial<UserSession> | null>('session', null)
+        );
+        if (!prevCachedSession || prevCachedSession.accountKey !== user.accountKey) {
+          setHistory(loadJson<PromptHistoryRecord[]>(`history_${user.accountKey}`, []));
+          setTemplates(loadJson<UserTemplate[]>(`templates_${user.accountKey}`, []));
+          setFavoriteStyleIds(
+            loadJson<string[]>(`favoriteStyles_${user.accountKey}`, DEFAULT_FAVORITE_STYLE_IDS)
+          );
+          setRecentStyleIds(
+            loadJson<string[]>(`recentStyles_${user.accountKey}`, DEFAULT_RECENT_STYLE_IDS)
+          );
+          setLastGeneratedImage(null);
+        }
         setSession((prev) => {
           const base =
             prev && prev.accountKey === user.accountKey
@@ -415,7 +444,7 @@ export default function App() {
     const accountKey = session?.accountKey;
     if (!accountKey || !userAuthToken) return;
     let cancelled = false;
-    fetch('/api/quota?touch=login', {
+    fetch('/api/quota', {
       credentials: 'same-origin',
       cache: 'no-store',
       headers: { Authorization: `Bearer ${userAuthToken}` },
@@ -523,8 +552,12 @@ export default function App() {
   }, [lastGeneratedImage]);
 
   useEffect(() => {
-    saveJson('favoriteStyles', favoriteStyleIds);
-  }, [favoriteStyleIds]);
+    if (session) {
+      saveJson(`favoriteStyles_${session.accountKey}`, favoriteStyleIds);
+    } else {
+      saveJson('favoriteStyles', favoriteStyleIds);
+    }
+  }, [favoriteStyleIds, session]);
 
   useEffect(() => {
     if (session) {
@@ -535,8 +568,12 @@ export default function App() {
   }, [templates, session]);
 
   useEffect(() => {
-    saveJson('recentStyles', recentStyleIds);
-  }, [recentStyleIds]);
+    if (session) {
+      saveJson(`recentStyles_${session.accountKey}`, recentStyleIds);
+    } else {
+      saveJson('recentStyles', recentStyleIds);
+    }
+  }, [recentStyleIds, session]);
 
   // Hydrate user workspace (favorites, recent styles, templates, history) from cloud when authenticated
   useEffect(() => {
@@ -781,6 +818,16 @@ export default function App() {
     setHistory(savedAccountHistory);
     const savedAccountTemplates = loadJson<UserTemplate[]>(`templates_${accountKey}`, []);
     setTemplates(savedAccountTemplates);
+    const savedAccountFavorites = loadJson<string[]>(
+      `favoriteStyles_${accountKey}`,
+      DEFAULT_FAVORITE_STYLE_IDS
+    );
+    setFavoriteStyleIds(savedAccountFavorites);
+    const savedAccountRecents = loadJson<string[]>(
+      `recentStyles_${accountKey}`,
+      DEFAULT_RECENT_STYLE_IDS
+    );
+    setRecentStyleIds(savedAccountRecents);
     if (previousRoute !== 'workbench') {
       setLastPrompt(null);
     }
@@ -814,6 +861,13 @@ export default function App() {
     }
     setRechargePlanId(planId);
     setRechargeOrderNo(null);
+    setRechargeModalOpen(true);
+  };
+
+  const handleResumePendingOrder = (orderNo: string) => {
+    if (!session || !orderNo) return;
+    setRechargePlanId(undefined);
+    setRechargeOrderNo(orderNo);
     setRechargeModalOpen(true);
   };
 
@@ -970,6 +1024,7 @@ export default function App() {
           adminToken={adminSession?.token ?? null}
           adminUser={adminSession?.user ?? null}
           skills={allSkills}
+          defaultFreeCredits={publicSettings.defaultFreeCredits}
           onAdminAuthenticated={(token, user) => {
             setAdminSession({ token, user });
           }}
@@ -1018,6 +1073,8 @@ export default function App() {
             isLoggedIn={Boolean(session)}
             styles={enabledSkills}
             favoriteStyleIds={favoriteStyleIds}
+            defaultFreeCredits={publicSettings.defaultFreeCredits}
+            maxBatchCount={publicSettings.maxBatchCount}
             onToggleFavoriteStyle={handleToggleFavoriteStyle}
             onStartCreation={handleStartCreation}
           />
@@ -1132,7 +1189,9 @@ export default function App() {
               onDeleteTemplate={handleDeleteTemplate}
               onTogglePinTemplate={handleTogglePinTemplate}
               onRedeemCode={handleRedeemCode}
+              onQuotaUpdated={applyServerQuotaToSession}
               onOpenRecharge={(planId) => handleOpenRecharge(planId)}
+              onResumePendingOrder={handleResumePendingOrder}
               ordersRefreshKey={ordersRefreshKey}
               onReturnWorkbench={() => handleNavigate('workbench')}
               onLogout={handleLogout}
@@ -1141,7 +1200,10 @@ export default function App() {
         )}
 
         {route === 'policy' && (
-          <PolicyView onBack={() => setRoute(previousRoute === 'policy' ? 'landing' : previousRoute)} />
+          <PolicyView
+            defaultFreeCredits={publicSettings.defaultFreeCredits}
+            onBack={() => setRoute(previousRoute === 'policy' ? 'landing' : previousRoute)}
+          />
         )}
       </main>
 

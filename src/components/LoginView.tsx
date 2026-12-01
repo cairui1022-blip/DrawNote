@@ -328,7 +328,7 @@ export function LoginView({
           </p>
         )}
 
-        {resolvedInvite?.valid && (
+        {resolvedInvite?.valid && publicSettings.allowRegistration && (
           <div className="mb-4 flex items-start gap-2.5 rounded-[4px] border border-[#c5dccb] bg-[#f2f9f4] px-3.5 py-2.5 text-xs text-[var(--green)]">
             <Gift className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <div className="min-w-0 leading-relaxed">
@@ -336,7 +336,9 @@ export function LoginView({
                 受好友「{resolvedInvite.inviterName}」邀请加入画语
               </p>
               <p className="mt-0.5 text-[11px] opacity-90">
-                完成新账号注册即可额外获赠 +{resolvedInvite.inviteeBonus} 创作积分，好友也将获得 +{resolvedInvite.rewardPerInvite} 积分奖励。
+                {resolvedInvite.inviterHasSlots
+                  ? `完成新账号注册即可额外获赠 +${resolvedInvite.inviteeBonus} 创作积分，好友也将获得 +${resolvedInvite.rewardPerInvite} 积分奖励。`
+                  : `完成新账号注册即可额外获赠 +${resolvedInvite.inviteeBonus} 创作积分欢迎礼（好友本轮邀约奖励名额已满）。`}
               </p>
             </div>
           </div>

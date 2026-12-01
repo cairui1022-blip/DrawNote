@@ -20,6 +20,7 @@ import type {
 
 interface ImageModelsAdminPanelProps {
   adminToken: string;
+  defaultFreeCredits?: number;
   onAvailableModelsChanged: (models: ImageModelPublicConfig[]) => void;
   onAdminUnauthorized?: () => void;
 }
@@ -55,6 +56,7 @@ function buildEmptyForm(provider: ImageProviderType = 'qwen'): ModelFormState {
 
 export function ImageModelsAdminPanel({
   adminToken,
+  defaultFreeCredits = 5,
   onAvailableModelsChanged,
   onAdminUnauthorized,
 }: ImageModelsAdminPanelProps) {
@@ -72,6 +74,8 @@ export function ImageModelsAdminPanel({
     ok: boolean;
     message: string;
   } | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const authHeaders = (json = false): Record<string, string> => ({
     ...(json ? { 'Content-Type': 'application/json' } : {}),
@@ -109,8 +113,22 @@ export function ImageModelsAdminPanel({
     };
   }, [adminToken]);
 
+  useEffect(() => {
+    if (!formModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFormModal(null);
+        setModalTestResult(null);
+        setModalError(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [formModal]);
+
   const openEditModal = (model: ImageModelAdminConfig) => {
     setModalTestResult(null);
+    setModalError(null);
     setFormModal({
       editingId: model.id,
       provider: model.provider,
@@ -129,6 +147,7 @@ export function ImageModelsAdminPanel({
     if (!formModal) return;
     setSaving(true);
     setFeedback(null);
+    setModalError(null);
     try {
       const isEdit = Boolean(formModal.editingId);
       const url = isEdit
@@ -144,7 +163,7 @@ export function ImageModelsAdminPanel({
           baseUrl: formModal.baseUrl.trim(),
           apiKey: formModal.apiKey.trim() || undefined,
           clearApiKey: formModal.clearApiKey,
-          enabled: formModal.enabled,
+          enabled: formModal.clearApiKey ? false : formModal.enabled,
           isDefault: formModal.isDefault,
         }),
       });
@@ -154,7 +173,9 @@ export function ImageModelsAdminPanel({
       }
       const data = await res.json();
       if (!res.ok) {
-        showFeedback(false, data.message || '保存生图模型配置失败。');
+        const msg = data.message || '保存生图模型配置失败。';
+        setModalError(msg);
+        showFeedback(false, msg);
         return;
       }
       setModels(data.models);
@@ -170,9 +191,12 @@ export function ImageModelsAdminPanel({
       }
       setFormModal(null);
       setModalTestResult(null);
+      setModalError(null);
       showFeedback(true, `已保存「${data.model.label}」服务端模型与密钥配置，可点击「验证连通性」确认可用。`);
     } catch {
-      showFeedback(false, '网络请求异常，未能保存生图模型配置。');
+      const msg = '网络请求异常，未能保存生图模型配置。';
+      setModalError(msg);
+      showFeedback(false, msg);
     } finally {
       setSaving(false);
     }
@@ -240,6 +264,7 @@ export function ImageModelsAdminPanel({
           modelName: formModal.modelName.trim(),
           baseUrl: formModal.baseUrl.trim(),
           apiKey: formModal.apiKey.trim() || undefined,
+          clearApiKey: formModal.clearApiKey,
         }),
       });
       if (res.status === 401) {
@@ -304,6 +329,7 @@ export function ImageModelsAdminPanel({
 
   const handleDeleteModel = async (model: ImageModelAdminConfig) => {
     setFeedback(null);
+    setConfirmDeleteId(null);
     try {
       const res = await fetch(`/api/admin/image-models/${encodeURIComponent(model.id)}`, {
         method: 'DELETE',
@@ -344,7 +370,7 @@ export function ImageModelsAdminPanel({
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
               所有生图 API Key 均加密隔离保存在服务端，绝不回传至用户浏览器。每位登录用户默认享有{' '}
-              <span className="font-semibold text-[var(--green)]">5 次</span>{' '}
+              <span className="font-semibold text-[var(--green)]">{defaultFreeCredits} 次</span>{' '}
               站内生图额度，由服务端强校验扣减并在生图失败时自动退回。当前已上线{' '}
               <span className="font-tabular font-semibold text-[var(--ink)]">{activeCount}</span>{' '}
               个可用生图模型。
@@ -356,6 +382,7 @@ export function ImageModelsAdminPanel({
           type="button"
           onClick={() => {
             setModalTestResult(null);
+            setModalError(null);
             setFormModal(buildEmptyForm('qwen'));
           }}
           className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--green)] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[var(--green-hover)]"
@@ -532,15 +559,34 @@ export function ImageModelsAdminPanel({
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteModel(model)}
-                    aria-label={`删除模型 ${model.label}`}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#e7c3be] bg-white px-2.5 py-1.5 text-xs font-medium text-[#9e3124] hover:bg-[#fdf4f3]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>删除</span>
-                  </button>
+                  {confirmDeleteId === model.id ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteModel(model)}
+                        className="cursor-pointer rounded-lg bg-[#9e3124] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#7d241a]"
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="cursor-pointer rounded-lg border border-[var(--border)] bg-white px-2 py-1.5 text-xs text-[var(--ink-soft)] hover:bg-[var(--light)]"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(model.id)}
+                      aria-label={`删除模型 ${model.label}`}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#e7c3be] bg-white px-2.5 py-1.5 text-xs font-medium text-[#9e3124] hover:bg-[#fdf4f3]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>删除</span>
+                    </button>
+                  )}
                 </div>
               </article>
             );
@@ -555,7 +601,11 @@ export function ImageModelsAdminPanel({
           aria-modal="true"
           aria-labelledby="image-model-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#183628]/45 p-4 backdrop-blur-xs"
-          onClick={() => setFormModal(null)}
+          onClick={() => {
+            setFormModal(null);
+            setModalTestResult(null);
+            setModalError(null);
+          }}
         >
           <div
             className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-white shadow-2xl"
@@ -570,7 +620,11 @@ export function ImageModelsAdminPanel({
               </h2>
               <button
                 type="button"
-                onClick={() => setFormModal(null)}
+                onClick={() => {
+                  setFormModal(null);
+                  setModalTestResult(null);
+                  setModalError(null);
+                }}
                 aria-label="关闭模型配置弹窗"
                 className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] text-[var(--ink)] hover:bg-[var(--light)]"
               >
@@ -579,13 +633,10 @@ export function ImageModelsAdminPanel({
             </div>
 
             <form onSubmit={handleSaveModal} className="subtle-scroll flex-1 space-y-4 overflow-y-auto p-6">
-              <div>
-                <label
-                  htmlFor="img-model-provider"
-                  className="mb-1.5 block text-xs font-semibold text-[var(--ink)]"
-                >
+              <div role="group" aria-label="模型平台 / 协议类型">
+                <span className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
                   模型平台 / 协议类型
-                </label>
+                </span>
                 <div className="grid grid-cols-2 gap-2">
                   {PROVIDER_ORDER.map((prov) => {
                     const meta = IMAGE_PROVIDER_PRESETS[prov];
@@ -745,11 +796,21 @@ export function ImageModelsAdminPanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-5 pt-1">
-                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink)]">
+                <label
+                  className={`flex items-center gap-2 text-xs font-medium ${
+                    formModal.clearApiKey
+                      ? 'cursor-not-allowed text-[var(--muted)] opacity-60'
+                      : 'cursor-pointer text-[var(--ink)]'
+                  }`}
+                >
                   <input
                     type="checkbox"
-                    checked={formModal.enabled}
-                    onChange={(e) => setFormModal({ ...formModal, enabled: e.target.checked })}
+                    disabled={formModal.clearApiKey}
+                    checked={formModal.clearApiKey ? false : formModal.enabled}
+                    onChange={(e) => {
+                      setModalError(null);
+                      setFormModal({ ...formModal, enabled: e.target.checked });
+                    }}
                     className="accent-[var(--green)]"
                   />
                   <span>保存后立即启用上线</span>
@@ -765,6 +826,15 @@ export function ImageModelsAdminPanel({
                   <span>设为默认生图模型</span>
                 </label>
               </div>
+
+              {modalError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[#e7c3be] bg-[#fdf4f3] px-3.5 py-2.5 text-xs font-medium leading-relaxed text-[#9e3124]"
+                >
+                  {modalError}
+                </div>
+              )}
 
               {modalTestResult && (
                 <div
@@ -800,6 +870,7 @@ export function ImageModelsAdminPanel({
                     onClick={() => {
                       setFormModal(null);
                       setModalTestResult(null);
+                      setModalError(null);
                     }}
                     className="cursor-pointer rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-medium text-[var(--ink)] hover:bg-[var(--light)]"
                   >

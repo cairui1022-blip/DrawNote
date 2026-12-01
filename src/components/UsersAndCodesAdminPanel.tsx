@@ -15,6 +15,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { copyTextToClipboard } from '../utils/clipboard';
 import type {
   AdminUserSummary,
   AdminUsersOverview,
@@ -88,6 +89,7 @@ export function UsersAndCodesAdminPanel({
   const [codeStatusFilter, setCodeStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [expandedCode, setExpandedCode] = useState<string | null>(null);
   const [codeActionBusy, setCodeActionBusy] = useState<string | null>(null);
+  const [confirmDeleteCode, setConfirmDeleteCode] = useState<string | null>(null);
 
   const authHeaders = useCallback(
     (json = false): Record<string, string> => ({
@@ -141,6 +143,11 @@ export function UsersAndCodesAdminPanel({
     void fetchAll();
   }, [fetchAll]);
 
+  useEffect(() => {
+    setResetPasswordInput('');
+    setCreditReasonInput('');
+  }, [selectedAccountKey]);
+
   const filteredUsers = useMemo<AdminUserSummary[]>(() => {
     const list = overview?.users ?? [];
     const q = userSearch.trim().toLowerCase();
@@ -157,14 +164,13 @@ export function UsersAndCodesAdminPanel({
   }, [overview, userSearch, authFilter]);
 
   const selectedUser = useMemo<AdminUserSummary | null>(() => {
-    const list = overview?.users ?? [];
+    if (filteredUsers.length === 0) return null;
     return (
-      list.find((u) => u.accountKey === selectedAccountKey) ??
+      filteredUsers.find((u) => u.accountKey === selectedAccountKey) ??
       filteredUsers[0] ??
-      list[0] ??
       null
     );
-  }, [overview, selectedAccountKey, filteredUsers]);
+  }, [selectedAccountKey, filteredUsers]);
 
   const activeCodesCount = useMemo(
     () => codes.filter((c) => getCodeStatus(c).key === 'active').length,
@@ -188,14 +194,14 @@ export function UsersAndCodesAdminPanel({
   }, [codes, codeSearch, codeStatusFilter]);
 
   const copyText = async (key: string, text: string, successMsg: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       setCopiedKey(key);
       showFeedback(true, successMsg);
       window.setTimeout(() => {
         setCopiedKey((prev) => (prev === key ? null : prev));
       }, 1800);
-    } catch {
+    } else {
       showFeedback(false, '浏览器剪贴板受限，请手动选中复制。');
     }
   };
@@ -318,7 +324,11 @@ export function UsersAndCodesAdminPanel({
       return;
     }
     const header = ['兑换码', '单码额度', '已使用', '人数上限', '状态', '有效期', '备注', '创建时间'];
-    const escapeCell = (val: string | number) => `"${String(val).replace(/"/g, '""')}"`;
+    const escapeCell = (val: string | number) => {
+      const str = String(val);
+      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const rows = filteredCodes.map((record) => [
       record.code,
       record.credits,
@@ -410,6 +420,7 @@ export function UsersAndCodesAdminPanel({
 
   const handleDeleteCode = async (record: RedeemCodeRecord) => {
     setCodeActionBusy(record.code);
+    setConfirmDeleteCode(null);
     try {
       const res = await fetch(`/api/admin/redeem-codes/${encodeURIComponent(record.code)}`, {
         method: 'DELETE',
@@ -879,7 +890,7 @@ export function UsersAndCodesAdminPanel({
                       <p className="text-[11px] text-[var(--muted)]">暂无操作流水</p>
                     ) : (
                       selectedUser.creditLogs.map((log) => {
-                        const isPositive = log.delta.startsWith('+');
+                        const isPositive = /(^|\s)\+\d/.test(log.delta.trim());
                         return (
                           <div
                             key={log.id}
@@ -1226,15 +1237,35 @@ export function UsersAndCodesAdminPanel({
                               >
                                 {record.enabled ? '停用' : '启用'}
                               </button>
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void handleDeleteCode(record)}
-                                aria-label={`删除兑换码 ${record.code}`}
-                                className="cursor-pointer rounded-md p-1 text-[var(--muted)] hover:bg-[#fdf4f3] hover:text-[#9e3124] disabled:opacity-50"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              {confirmDeleteCode === record.code ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleDeleteCode(record)}
+                                    className="cursor-pointer rounded-md bg-[#9e3124] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#7d241a] disabled:opacity-50"
+                                  >
+                                    确认删除
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteCode(null)}
+                                    className="cursor-pointer rounded-md border border-[var(--border)] bg-white px-2 py-1 text-[11px] text-[var(--ink-soft)] hover:bg-[var(--light)]"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setConfirmDeleteCode(record.code)}
+                                  aria-label={`删除兑换码 ${record.code}`}
+                                  className="cursor-pointer rounded-md p-1 text-[var(--muted)] hover:bg-[#fdf4f3] hover:text-[#9e3124] disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>

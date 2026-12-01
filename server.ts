@@ -663,6 +663,65 @@ async function assertPublicEndpointSafe(rawUrl: string): Promise<string> {
   return check.normalizedUrl;
 }
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function fetchPublicUrlSafe(
+  rawUrl: string,
+  init: RequestInit = {},
+  maxRedirects = 3
+): Promise<Response> {
+  let currentUrl = await assertPublicEndpointSafe(rawUrl);
+  let currentInit: RequestInit = { ...init, redirect: 'manual' };
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const resp = await fetch(currentUrl, currentInit);
+    const status = resp.status;
+    const isRedirect = status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+    if (!isRedirect) {
+      return resp;
+    }
+
+    const location = resp.headers.get('location');
+    if (!location) {
+      return resp;
+    }
+    if (hop >= maxRedirects) {
+      throw new Error('目标接口重定向次数过多，已拦截请求。');
+    }
+
+    const prevOrigin = new URL(currentUrl).origin;
+    const nextResolved = new URL(location, currentUrl).toString();
+    const safeNextUrl = await assertPublicEndpointSafe(nextResolved);
+    const nextOrigin = new URL(safeNextUrl).origin;
+
+    // Strip Authorization header on cross-origin redirects to avoid credential leakage
+    const nextHeaders = new Headers(currentInit.headers);
+    if (nextOrigin !== prevOrigin) {
+      nextHeaders.delete('authorization');
+    }
+
+    const method = (currentInit.method || 'GET').toUpperCase();
+    const shouldDowngradeToGet = status === 303 || ((status === 301 || status === 302) && method === 'POST');
+    currentInit = {
+      ...currentInit,
+      method: shouldDowngradeToGet ? 'GET' : currentInit.method,
+      body: shouldDowngradeToGet ? undefined : currentInit.body,
+      headers: nextHeaders,
+      redirect: 'manual',
+    };
+    currentUrl = safeNextUrl;
+  }
+
+  throw new Error('目标接口重定向次数过多，已拦截请求。');
+}
+
 const MAX_GENERATED_IMAGES_COUNT = 300;
 const MAX_GENERATED_IMAGES_BYTES = 400 * 1024 * 1024;
 let lastImagePruneAt = 0;
@@ -798,10 +857,9 @@ async function downloadSafeRemoteImage(
   if (parentSignal?.aborted) {
     throw new Error('JOB_CANCELLED');
   }
-  const safeUrl = await assertPublicEndpointSafe(remoteUrl);
   const linked = createLinkedAbortController(parentSignal, 35_000);
   try {
-    const resp = await fetch(safeUrl, { signal: linked.signal });
+    const resp = await fetchPublicUrlSafe(remoteUrl, { signal: linked.signal });
     if (!resp.ok) {
       throw new Error(`下载生成图片失败（HTTP ${resp.status}）`);
     }
@@ -914,11 +972,10 @@ async function callUpstreamImageProvider(params: {
     promptExtend,
   });
 
-  const safeEndpoint = await assertPublicEndpointSafe(spec.endpoint);
   const linked = createLinkedAbortController(abortSignal, 75_000);
   let payload: unknown;
   try {
-    const resp = await fetch(safeEndpoint, {
+    const resp = await fetchPublicUrlSafe(spec.endpoint, {
       method: 'POST',
       headers: spec.headers,
       body: JSON.stringify(spec.body),
@@ -961,7 +1018,7 @@ async function callUpstreamImageProvider(params: {
       const pollLinked = createLinkedAbortController(abortSignal, 15_000);
       let pollData: unknown;
       try {
-        const pollResp = await fetch(pollUrl, {
+        const pollResp = await fetchPublicUrlSafe(pollUrl, {
           headers: { Authorization: `Bearer ${apiKey}` },
           signal: pollLinked.signal,
         });
@@ -1038,8 +1095,7 @@ async function runVisualDirector(params: {
       attemptedQwenDirector = true;
       const linked = createLinkedAbortController(abortSignal, 8_000);
       try {
-        const safeChatUrl = await assertPublicEndpointSafe(chatUrl);
-        const resp = await fetch(safeChatUrl, {
+        const resp = await fetchPublicUrlSafe(chatUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1141,13 +1197,11 @@ async function testImageModelConnectivity(params: {
     prompt: testPrompt,
     ratio: '1:1',
   });
-  const safeEndpoint = await assertPublicEndpointSafe(spec.endpoint);
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 25_000);
   let payload: unknown;
   try {
-    const resp = await fetch(safeEndpoint, {
+    const resp = await fetchPublicUrlSafe(spec.endpoint, {
       method: 'POST',
       headers: spec.headers,
       body: JSON.stringify(spec.body),
@@ -1188,10 +1242,18 @@ async function testImageModelConnectivity(params: {
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 1200));
-      const pollResp = await fetch(pollUrl, {
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
-      const pollData = await pollResp.json();
+      const pollController = new AbortController();
+      const pollTimeout = setTimeout(() => pollController.abort(), 10_000);
+      let pollData: unknown;
+      try {
+        const pollResp = await fetchPublicUrlSafe(pollUrl, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: pollController.signal,
+        });
+        pollData = await pollResp.json();
+      } finally {
+        clearTimeout(pollTimeout);
+      }
       const polled = extractImageCandidateFromPayload(pollData);
       if (polled.url || polled.base64) {
         return {
@@ -1539,7 +1601,10 @@ async function startServer() {
     const token = extractBearerToken(req);
     const verified = adminAuth.verifyToken(token);
     if (!verified) {
-      res.status(401).json({ message: '此操作仅限已登录的管理员账号执行，请先登录管理后台。' });
+      res.status(401).json({
+        code: 'ADMIN_UNAUTHORIZED',
+        message: '此操作仅限已登录的管理员账号执行，请先登录管理后台。',
+      });
       return;
     }
     res.locals.adminUsername = verified.sub;
@@ -1562,12 +1627,77 @@ async function startServer() {
     next();
   };
 
+  // Lightweight in-memory sliding-window rate limiter for auth & redeem endpoints
+  const rateLimitBuckets = new Map<string, number[]>();
+  const createRateLimiter = (opts: {
+    keyPrefix: string;
+    windowMs: number;
+    max: number;
+    message?: string;
+  }): express.RequestHandler => {
+    return (req, res, next) => {
+      const ip =
+        (typeof req.ip === 'string' && req.ip) ||
+        req.socket?.remoteAddress ||
+        'unknown';
+      const bucketKey = `${opts.keyPrefix}:${ip}`;
+      const now = Date.now();
+      const cutoff = now - opts.windowMs;
+      const existing = rateLimitBuckets.get(bucketKey);
+      const active = existing ? existing.filter((ts) => ts > cutoff) : [];
+      if (active.length >= opts.max) {
+        const retryAfterSec = Math.max(1, Math.ceil((active[0] + opts.windowMs - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          ok: false,
+          message: opts.message || `操作过于频繁，请在 ${retryAfterSec} 秒后重试。`,
+        });
+        return;
+      }
+      active.push(now);
+      rateLimitBuckets.set(bucketKey, active);
+      if (rateLimitBuckets.size > 2000) {
+        for (const [k, stamps] of rateLimitBuckets.entries()) {
+          if (stamps.length === 0 || stamps[stamps.length - 1] <= cutoff) {
+            rateLimitBuckets.delete(k);
+          }
+        }
+      }
+      next();
+    };
+  };
+
+  const adminLoginLimiter = createRateLimiter({
+    keyPrefix: 'admin_login',
+    windowMs: 10 * 60 * 1000,
+    max: 20,
+    message: '管理员登录尝试过于频繁，请稍后再试。',
+  });
+  const userAuthLimiter = createRateLimiter({
+    keyPrefix: 'user_auth',
+    windowMs: 10 * 60 * 1000,
+    max: 30,
+    message: '登录或注册请求过于频繁，请稍后再试。',
+  });
+  const sendCodeLimiter = createRateLimiter({
+    keyPrefix: 'send_code',
+    windowMs: 10 * 60 * 1000,
+    max: 15,
+    message: '验证码发送请求过于频繁，请稍后再试。',
+  });
+  const redeemLimiter = createRateLimiter({
+    keyPrefix: 'redeem_code',
+    windowMs: 10 * 60 * 1000,
+    max: 20,
+    message: '兑换码校验过于频繁，请稍后再试。',
+  });
+
   // --- Dedicated Admin Auth Endpoints ---
   app.get('/api/admin/status', (_req, res) => {
     res.json(adminAuth.getStatus());
   });
 
-  app.post('/api/admin/setup', (req, res) => {
+  app.post('/api/admin/setup', adminLoginLimiter, (req, res) => {
     const { username = '', password = '' } = req.body as {
       username?: string;
       password?: string;
@@ -1586,7 +1716,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/login', (req, res) => {
+  app.post('/api/admin/login', adminLoginLimiter, (req, res) => {
     const { username = '', password = '' } = req.body as {
       username?: string;
       password?: string;
@@ -1656,13 +1786,16 @@ async function startServer() {
     res.json({ settings: toPublicSystemSettings(systemSettingsStore) });
   });
 
-  app.post('/api/auth/send-code', async (req, res) => {
+  app.post('/api/auth/send-code', sendCodeLimiter, async (req, res) => {
     const { email = '', purpose = 'register' } = (req.body ?? {}) as {
       email?: string;
       purpose?: string;
     };
-    const safePurpose: VerificationPurpose =
-      purpose === 'login' || purpose === 'reset' ? purpose : 'register';
+    if (purpose !== 'register') {
+      res.status(400).json({ message: '当前仅支持注册场景发送邮箱验证码。' });
+      return;
+    }
+    const safePurpose: VerificationPurpose = 'register';
     const emailCheck = validateEmailAddress(email);
     if (!emailCheck.ok) {
       res.status(400).json({ message: emailCheck.error || '请输入有效的邮箱地址。' });
@@ -1677,16 +1810,18 @@ async function startServer() {
       return;
     }
 
-    if (safePurpose === 'register') {
-      if (!systemSettingsStore.allowRegistration) {
-        res.status(403).json({ message: '当前站点暂未开放新用户注册。' });
-        return;
-      }
-      const existing = userAuth.getAccountByEmail(emailCheck.normalized);
-      if (existing?.passwordHash) {
-        res.status(409).json({ message: '该邮箱已注册，请直接登录。' });
-        return;
-      }
+    if (!systemSettingsStore.allowRegistration) {
+      res.status(403).json({ message: '当前站点暂未开放新用户注册。' });
+      return;
+    }
+    const existing = userAuth.getAccountByEmail(emailCheck.normalized);
+    if (existing?.disabled) {
+      res.status(403).json({ message: '该账号已被管理员停用，无法重新注册。' });
+      return;
+    }
+    if (existing?.passwordHash) {
+      res.status(409).json({ message: '该邮箱已注册，请直接登录。' });
+      return;
     }
 
     const otp = userAuth.createVerificationCode({
@@ -1702,14 +1837,15 @@ async function startServer() {
     }
 
     const siteTitle = systemSettingsStore.siteName || '画语 DrawNote';
-    const purposeLabel = safePurpose === 'register' ? '注册验证' : '登录验证';
+    const safeSiteTitleHtml = escapeHtml(siteTitle);
+    const purposeLabel = '注册验证';
     let delivery: Awaited<ReturnType<typeof sendTransactionalEmail>>;
     try {
       delivery = await sendTransactionalEmail(systemSettingsStore, {
         to: otp.email,
         subject: `[${otp.code}] ${siteTitle} 邮箱${purposeLabel}码`,
         text: `您好，您的 ${siteTitle} 邮箱${purposeLabel}码为：${otp.code}，5 分钟内有效。如非本人操作请忽略此邮件。`,
-        html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 12px;font-size:18px;color:#1f1f1d;">${siteTitle} · 邮箱${purposeLabel}</h2><p style="font-size:14px;color:#555;line-height:1.6;">请使用下方 6 位数字验证码完成验证（5 分钟内有效）：</p><div style="margin:20px 0;padding:14px 18px;background:#f7f5ef;border-radius:6px;font-size:28px;font-weight:700;letter-spacing:6px;color:#1f1f1d;text-align:center;">${otp.code}</div><p style="font-size:12px;color:#888;">如非本人操作，请直接忽略此邮件。</p></div>`,
+        html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 12px;font-size:18px;color:#1f1f1d;">${safeSiteTitleHtml} · 邮箱${purposeLabel}</h2><p style="font-size:14px;color:#555;line-height:1.6;">请使用下方 6 位数字验证码完成验证（5 分钟内有效）：</p><div style="margin:20px 0;padding:14px 18px;background:#f7f5ef;border-radius:6px;font-size:28px;font-weight:700;letter-spacing:6px;color:#1f1f1d;text-align:center;">${otp.code}</div><p style="font-size:12px;color:#888;">如非本人操作，请直接忽略此邮件。</p></div>`,
       });
     } catch (err) {
       userAuth.clearVerificationCode({ email: otp.email, purpose: safePurpose });
@@ -1731,7 +1867,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', userAuthLimiter, (req, res) => {
     const {
       authType,
       email = '',
@@ -1805,6 +1941,10 @@ async function startServer() {
       return;
     }
     const existingEmailAccount = userAuth.getAccount(`email:${emailCheck.normalized}`);
+    if (existingEmailAccount?.disabled) {
+      res.status(403).json({ message: '该账号已被管理员停用，无法重新注册。' });
+      return;
+    }
     if (existingEmailAccount && existingEmailAccount.passwordHash) {
       res.status(409).json({ message: '该邮箱已完成注册，请直接切换到「邮箱登录」输入密码。' });
       return;
@@ -1856,7 +1996,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', userAuthLimiter, (req, res) => {
     const {
       authType,
       email = '',
@@ -2236,35 +2376,40 @@ async function startServer() {
         const timer = setTimeout(() => controller.abort(), 12_000);
         try {
           const upstream = await fetch(queryUrl, { signal: controller.signal });
-          const data = (await upstream.json()) as {
-            alipay_trade_query_response?: {
-              code?: string;
-              trade_status?: string;
-              trade_no?: string;
-              total_amount?: string;
+          if (upstream.ok) {
+            const data = (await upstream.json()) as {
+              alipay_trade_query_response?: {
+                code?: string;
+                trade_status?: string;
+                trade_no?: string;
+                total_amount?: string;
+              };
             };
-          };
-          const trade = data.alipay_trade_query_response;
-          if (
-            trade &&
-            trade.code === '10000' &&
-            (trade.trade_status === 'TRADE_SUCCESS' || trade.trade_status === 'TRADE_FINISHED')
-          ) {
-            const paidFen = Math.round(Number(trade.total_amount) * 100);
-            const outcome = fulfillPaidOrderAtomic({
-              orderNo: existing.orderNo,
-              alipayTradeNo: trade.trade_no,
-              paidAmountFen: Number.isFinite(paidFen) ? paidFen : undefined,
-            });
-            if (outcome.ok) {
-              res.json({
-                ok: true,
-                paid: true,
-                order: outcome.order,
-                quota: outcome.quota,
-                message: outcome.message,
+            const trade = data.alipay_trade_query_response;
+            const rawAmount = typeof trade?.total_amount === 'string' ? trade.total_amount.trim() : '';
+            const paidFen = rawAmount ? Math.round(Number(rawAmount) * 100) : NaN;
+            if (
+              trade &&
+              trade.code === '10000' &&
+              (trade.trade_status === 'TRADE_SUCCESS' || trade.trade_status === 'TRADE_FINISHED') &&
+              Number.isFinite(paidFen) &&
+              paidFen > 0
+            ) {
+              const outcome = fulfillPaidOrderAtomic({
+                orderNo: existing.orderNo,
+                alipayTradeNo: trade.trade_no,
+                paidAmountFen: paidFen,
               });
-              return;
+              if (outcome.ok) {
+                res.json({
+                  ok: true,
+                  paid: true,
+                  order: outcome.order,
+                  quota: outcome.quota,
+                  message: outcome.message,
+                });
+                return;
+              }
             }
           }
         } finally {
@@ -2386,11 +2531,12 @@ async function startServer() {
       return;
     }
     const siteTitle = systemSettingsStore.siteName || '画语 DrawNote';
+    const safeSiteTitleHtml = escapeHtml(siteTitle);
     const delivery = await sendTransactionalEmail(systemSettingsStore, {
       to: emailCheck.normalized,
       subject: `[测试邮件] ${siteTitle} 邮件服务连通性验证`,
       text: `您好！这是一封来自 ${siteTitle} 管理后台的测试邮件。如果您收到此邮件，说明当前邮件发信服务已配置成功。发送时间：${formatServerTimestamp()}`,
-      html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:20px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 10px;font-size:16px;color:#1f1f1d;">${siteTitle} · 邮件服务测试成功</h2><p style="font-size:13px;color:#444;line-height:1.6;">收到此邮件表示管理后台配置的发信通道可正常工作，现已支持发送邮箱验证码。</p><p style="font-size:12px;color:#888;">发送时间：${formatServerTimestamp()}</p></div>`,
+      html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:20px;border:1px solid #e5e2d8;border-radius:8px;"><h2 style="margin:0 0 10px;font-size:16px;color:#1f1f1d;">${safeSiteTitleHtml} · 邮件服务测试成功</h2><p style="font-size:13px;color:#444;line-height:1.6;">收到此邮件表示管理后台配置的发信通道可正常工作，现已支持发送邮箱验证码。</p><p style="font-size:12px;color:#888;">发送时间：${formatServerTimestamp()}</p></div>`,
     });
     if (!delivery.ok) {
       res.status(422).json({ ok: false, message: delivery.message });
@@ -2586,7 +2732,10 @@ async function startServer() {
   });
 
   app.post('/api/admin/image-models/test', requireAdminAuth, async (req, res) => {
-    const body = req.body as Partial<ImageModelUpsertInput> & { editingId?: string };
+    const body = req.body as Partial<ImageModelUpsertInput> & {
+      editingId?: string;
+      clearApiKey?: boolean;
+    };
     const existing = body.editingId
       ? imageModelsStore.find((m) => m.id === body.editingId)
       : undefined;
@@ -2612,13 +2761,20 @@ async function startServer() {
     }
 
     const rawInputKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (body.clearApiKey && !rawInputKey) {
+      res.status(400).json({
+        ok: false,
+        message: '当前已勾选清除 API Key，保存后该模型将无密钥并停用，无法进行连通性验证。',
+      });
+      return;
+    }
     const candidateRecord: StoredImageModelRecord = {
       id: existing?.id ?? 'draft-test',
       label: (typeof body.label === 'string' && body.label.trim()) || existing?.label || modelName,
       provider,
       modelName,
       baseUrl: urlCheck.normalizedUrl,
-      apiKey: rawInputKey || existing?.apiKey || '',
+      apiKey: rawInputKey || (body.clearApiKey ? '' : existing?.apiKey || ''),
       enabled: true,
       isDefault: false,
       supportedRatios: [...SUPPORTED_IMAGE_RATIOS],
@@ -2859,23 +3015,21 @@ async function startServer() {
   });
 
   // --- Server-Side User Image Quota (Authenticated; Configurable Free Credits per User) ---
-  app.get('/api/quota', requireUserAuth, (req, res) => {
+  app.get('/api/quota', requireUserAuth, (_req, res) => {
     const userAccount = res.locals.userAccount as StoredUserAccount;
     const accountKey = userAccount.accountKey;
     if (userAuth.isAccountDisabled(accountKey)) {
       res.status(403).json({ code: 'ACCOUNT_DISABLED', message: '该账号已被管理员停用。' });
       return;
     }
-    const touchLogin = req.query.touch === 'login' || req.query.touch === '1';
     const quota = getOrCreateUserQuota(accountKey, {
       displayName: userAccount.displayName,
-      touchLogin,
     });
     res.setHeader('Cache-Control', 'no-store');
     res.json({ quota });
   });
 
-  app.post('/api/quota/redeem', requireUserAuth, (req, res) => {
+  app.post('/api/quota/redeem', redeemLimiter, requireUserAuth, (req, res) => {
     const userAccount = res.locals.userAccount as StoredUserAccount;
     const accountKey = userAccount.accountKey;
     const { code = '' } = (req.body ?? {}) as { code?: string };
@@ -3167,6 +3321,7 @@ async function startServer() {
 
       const nextPatches = { ...overridesStore.patches };
       const nextCustom = [...overridesStore.custom];
+      const importedIds: string[] = [];
       let importedCount = 0;
       const now = new Date().toLocaleString('zh-CN', { hour12: false });
 
@@ -3228,6 +3383,7 @@ async function startServer() {
             nextCustom.unshift(customEntry);
           }
         }
+        importedIds.push(id);
         importedCount += 1;
       }
 
@@ -3237,7 +3393,7 @@ async function startServer() {
       }
 
       saveOverrides({ patches: nextPatches, custom: nextCustom });
-      res.json({ importedCount, ...summarizeSkills(getLiveSkills()) });
+      res.json({ importedCount, importedIds, ...summarizeSkills(getLiveSkills()) });
     } catch (err) {
       const message = err instanceof Error ? err.message : '导入解析失败，请检查格式。';
       res.status(400).json({ message });
@@ -4159,6 +4315,10 @@ async function startServer() {
       res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
     }
     next();
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, message: '请求的接口路径不存在。' });
   });
 
   if (isProduction) {

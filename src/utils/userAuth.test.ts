@@ -149,6 +149,39 @@ test('UserAuthManager registers and authenticates mainland phone accounts with p
   assert.equal(relogin.ok, true);
 });
 
+test('UserAuthManager prevents disabled legacy/passwordless accounts from self-unbanning via re-registration', () => {
+  const storePath = createTempStorePath('users-disabled-rereg.json');
+  const mgr = new UserAuthManager(storePath, 'test-signing-secret-disabled-rereg');
+
+  // Admin disables a legacy email account that has no passwordHash yet
+  mgr.adminSetAccountDisabled({
+    accountKey: 'email:banned@example.com',
+    disabled: true,
+    displayName: '违规邮箱用户',
+  });
+  const emailAttempt = mgr.registerEmailUser({
+    email: 'banned@example.com',
+    password: 'NewPassword2026',
+  });
+  assert.equal(emailAttempt.ok, false);
+  if (!emailAttempt.ok) assert.equal(emailAttempt.status, 403);
+  assert.equal(mgr.isAccountDisabled('email:banned@example.com'), true);
+
+  // Admin disables a legacy phone account that has no passwordHash yet
+  mgr.adminSetAccountDisabled({
+    accountKey: 'phone:13800138000',
+    disabled: true,
+    displayName: '违规手机用户',
+  });
+  const phoneAttempt = mgr.registerPhoneUser({
+    phone: '13800138000',
+    password: 'NewPassword2026',
+  });
+  assert.equal(phoneAttempt.ok, false);
+  if (!phoneAttempt.ok) assert.equal(phoneAttempt.status, 403);
+  assert.equal(mgr.isAccountDisabled('phone:13800138000'), true);
+});
+
 test('UserAuthManager OTP enforces cooldown, expiry, max attempts, and single-use consumption', () => {
   const storePath = createTempStorePath('users-otp.json');
   const mgr = new UserAuthManager(storePath, 'test-signing-secret-1234567890');

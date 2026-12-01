@@ -299,6 +299,13 @@ export class UserAuthManager {
 
     const accountKey = `email:${emailCheck.normalized}`;
     const existing = this.accounts[accountKey];
+    if (existing?.disabled) {
+      return {
+        ok: false,
+        status: 403,
+        error: '该账号已被管理员停用，无法重新注册。',
+      };
+    }
     if (existing && existing.passwordHash) {
       return {
         ok: false,
@@ -394,6 +401,13 @@ export class UserAuthManager {
 
     const accountKey = `phone:${phoneCheck.normalized}`;
     const existing = this.accounts[accountKey];
+    if (existing?.disabled) {
+      return {
+        ok: false,
+        status: 403,
+        error: '该账号已被管理员停用，无法重新注册。',
+      };
+    }
     if (existing && existing.passwordHash) {
       return {
         ok: false,

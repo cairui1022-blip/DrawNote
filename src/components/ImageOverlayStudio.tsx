@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { GeneratedImageArtifact, GeneratedImageItem } from '../types';
 import { downloadImagesAsZip } from '../utils/zipExport';
+import { downloadSingleImage } from '../utils/clipboard';
 
 interface ImageOverlayStudioProps {
   artifact: GeneratedImageArtifact;
@@ -43,6 +44,8 @@ export function ImageOverlayStudio({
 
   const [activeIndex, setActiveIndex] = useState(0);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
   const [zipBusy, setZipBusy] = useState(false);
   const [zipFeedback, setZipFeedback] = useState<string | null>(null);
 
@@ -57,11 +60,25 @@ export function ImageOverlayStudio({
   const isRegeneratingThisFrame = regeneratingFrameIndex === safeIndex;
   const isAnyBusy = regenerating || regeneratingFrameIndex !== null;
 
-  const handleDownloadCurrent = () => {
-    const link = document.createElement('a');
-    link.href = currentItem.imageUrl;
-    link.download = `drawnote-${safeIndex + 1}-${Date.now()}.png`;
-    link.click();
+  const handleDownloadCurrent = async () => {
+    if (downloadBusy) return;
+    setDownloadBusy(true);
+    setDownloadFeedback(null);
+    try {
+      const res = await downloadSingleImage(
+        currentItem.imageUrl,
+        `drawnote-${safeIndex + 1}-${Date.now()}`
+      );
+      if (!res.ok && res.error) {
+        setDownloadFeedback(res.error);
+        window.setTimeout(() => setDownloadFeedback(null), 3200);
+      } else if (res.openedInNewTab) {
+        setDownloadFeedback('已在新标签打开原图');
+        window.setTimeout(() => setDownloadFeedback(null), 2600);
+      }
+    } finally {
+      setDownloadBusy(false);
+    }
   };
 
   const handleDownloadAllZip = async () => {
@@ -232,11 +249,20 @@ export function ImageOverlayStudio({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleDownloadCurrent}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] bg-[var(--ink)] px-3.5 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b]"
+            disabled={downloadBusy}
+            onClick={() => void handleDownloadCurrent()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] bg-[var(--ink)] px-3.5 py-2 text-xs font-semibold text-[#fbf9f4] transition-colors hover:bg-[#2e2e2b] disabled:opacity-60"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{items.length > 1 ? '下载本张' : '下载高清图'}</span>
+            {downloadBusy ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>
+              {downloadBusy
+                ? '下载中…'
+                : downloadFeedback || (items.length > 1 ? '下载本张' : '下载高清图')}
+            </span>
           </button>
 
           {items.length > 1 && (

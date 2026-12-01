@@ -151,21 +151,31 @@ export function AlipayRechargeModal({
     ...(userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : {}),
   });
 
-  // If opened from an Alipay redirect return (?alipay_order=...), auto-sync that order once
+  // If opened from an Alipay redirect return (?alipay_order=...), auto-sync that order once authenticated
   useEffect(() => {
     if (!open || !initialOrderNo || (!session && !userAuthToken)) return;
     if (autoSyncedOrderRef.current === initialOrderNo) return;
     autoSyncedOrderRef.current = initialOrderNo;
     let cancelled = false;
     setSyncing(true);
+    setErrorMsg('');
     fetch(`/api/payments/orders/${encodeURIComponent(initialOrderNo)}/sync`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: buildAuthHeaders(false),
     })
-      .then((res) => res.json().catch(() => ({})))
-      .then((data) => {
-        if (cancelled) return;
+      .then(async (res) => {
+        if (res.status === 401 && !userAuthToken) {
+          // Session token from /api/auth/me may still be hydrating; allow retry once userAuthToken arrives
+          autoSyncedOrderRef.current = null;
+          return null;
+        }
+        const data = await res.json().catch(() => ({}));
+        return { ok: res.ok, status: res.status, data };
+      })
+      .then((result) => {
+        if (cancelled || !result) return;
+        const { data } = result;
         if (data.order) {
           const order = data.order as PaymentOrderRecord;
           setActiveOrder(order);
@@ -178,11 +188,18 @@ export function AlipayRechargeModal({
               order,
               totalCredits: data.quota?.totalCredits,
             });
+          } else if (order.mode !== 'demo' && typeof data.message === 'string' && data.message) {
+            setErrorMsg(data.message);
           }
+        } else if (!result.ok && typeof data.message === 'string' && data.message) {
+          setErrorMsg(data.message);
         }
       })
       .catch(() => {
-        // Ignore auto-sync errors
+        if (!cancelled) {
+          autoSyncedOrderRef.current = null;
+          setErrorMsg('自动核验订单到账状态失败，请点击刷新或前往账户页重试。');
+        }
       })
       .finally(() => {
         if (!cancelled) setSyncing(false);
@@ -195,8 +212,20 @@ export function AlipayRechargeModal({
   useEffect(() => {
     if (!open) {
       autoSyncedOrderRef.current = null;
+      return;
     }
-  }, [open]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActiveOrder(null);
+        setPayUrl(null);
+        setPaidSuccessInfo(null);
+        setErrorMsg('');
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -536,10 +565,14 @@ export function AlipayRechargeModal({
               ) : (
                 <div className="rounded-[4px] border border-[var(--border)] bg-[var(--bg)] p-5">
                   <p className="text-xs font-semibold text-[var(--ink)]">
-                    请点击下方按钮前往支付宝官方收银台完成付款
+                    {payUrl
+                      ? '请点击下方按钮前往支付宝官方收银台完成付款'
+                      : '当前订单尚未收到支付宝支付成功确认'}
                   </p>
                   <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
-                    付款成功后，支付宝将通过 RSA2 异步通知自动发放积分；若页面未自动更新，请点击「我已完成支付，刷新到账状态」主动向支付宝核验。
+                    {payUrl
+                      ? '付款成功后，支付宝将通过 RSA2 异步通知自动发放积分；若页面未自动更新，请点击「我已完成支付，刷新到账状态」主动向支付宝核验。'
+                      : '如你已在支付宝完成付款，请稍候几秒后点击「我已完成支付，刷新到账状态」主动核验到账；如尚未支付，可点击「更换套餐」重新发起支付。'}
                   </p>
 
                   {errorMsg && (

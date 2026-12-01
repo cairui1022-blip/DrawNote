@@ -12,6 +12,7 @@ import {
   LogOut,
   Pencil,
   Pin,
+  RefreshCw,
   RotateCcw,
   Trash2,
   Users,
@@ -19,12 +20,14 @@ import {
 import { LAYOUTS, PURPOSES, STYLES } from '../data/catalog';
 import { summarizeDraftConditions } from '../utils/promptEngine';
 import { downloadImagesAsZip } from '../utils/zipExport';
+import { copyTextToClipboard, downloadSingleImage } from '../utils/clipboard';
 import type {
   CreationDraft,
   CreditPlan,
   PaymentOrderRecord,
   PromptHistoryRecord,
   ReferralSummary,
+  ServerUserQuota,
   StyleItem,
   UserSession,
   UserTemplate,
@@ -47,7 +50,9 @@ interface AccountViewProps {
   onDeleteTemplate: (id: string) => void;
   onTogglePinTemplate: (id: string) => void;
   onRedeemCode: (code: string) => Promise<{ ok: boolean; message: string }>;
+  onQuotaUpdated?: (quota: ServerUserQuota) => void;
   onOpenRecharge: (planId?: string) => void;
+  onResumePendingOrder?: (orderNo: string) => void;
   ordersRefreshKey?: number;
   onReturnWorkbench: () => void;
   onLogout: () => void;
@@ -74,7 +79,9 @@ export function AccountView({
   onDeleteTemplate,
   onTogglePinTemplate,
   onRedeemCode,
+  onQuotaUpdated,
   onOpenRecharge,
+  onResumePendingOrder,
   ordersRefreshKey = 0,
   onReturnWorkbench,
   onLogout,
@@ -83,8 +90,13 @@ export function AccountView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activeFrameByRecordId, setActiveFrameByRecordId] = useState<Record<string, number>>({});
   const [zipBusyRecordId, setZipBusyRecordId] = useState<string | null>(null);
+  const [zipFeedbackByRecordId, setZipFeedbackByRecordId] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
+  const [downloadingImageKey, setDownloadingImageKey] = useState<string | null>(null);
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
   const [editingTemplateName, setEditingTemplateName] = useState('');
+  const [confirmDeleteTemplateId, setConfirmDeleteTemplateId] = useState<string | null>(null);
   const [redeemInput, setRedeemInput] = useState('');
   const [redeemFeedback, setRedeemFeedback] = useState<{ ok: boolean; message: string } | null>(
     null
@@ -99,6 +111,12 @@ export function AccountView({
   const [creditPlans, setCreditPlans] = useState<CreditPlan[]>([]);
   const [paymentOrders, setPaymentOrders] = useState<PaymentOrderRecord[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
+  const [syncingOrderNo, setSyncingOrderNo] = useState<string | null>(null);
+  const [orderSyncFeedback, setOrderSyncFeedback] = useState<{
+    orderNo: string;
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   // Account password update state (supports both email & phone)
   const [pwPanelOpen, setPwPanelOpen] = useState(false);
@@ -241,33 +259,6 @@ export function AccountView({
     return item.type === taskFilter;
   });
 
-  const copyTextToClipboard = async (text: string): Promise<boolean> => {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall through to legacy execCommand fallback
-      }
-    }
-    try {
-      const textarea = document.createElement('textarea');
-      textarea.value = text;
-      textarea.setAttribute('readonly', 'true');
-      textarea.style.position = 'fixed';
-      textarea.style.top = '-9999px';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      const copied = document.execCommand('copy');
-      document.body.removeChild(textarea);
-      return Boolean(copied);
-    } catch {
-      return false;
-    }
-  };
-
   const handleCopyTask = async (record: PromptHistoryRecord) => {
     const ok = await copyTextToClipboard(record.promptText);
     if (ok) {
@@ -276,20 +267,107 @@ export function AccountView({
     }
   };
 
+  const handleDownloadTaskImage = async (record: PromptHistoryRecord, url: string, frameIndex: number) => {
+    const key = `${record.id}_${frameIndex}`;
+    if (downloadingImageKey) return;
+    setDownloadingImageKey(key);
+    try {
+      const res = await downloadSingleImage(url, `drawnote-${record.id}-${frameIndex + 1}`);
+      if (!res.ok && res.error) {
+        setZipFeedbackByRecordId((prev) => ({
+          ...prev,
+          [record.id]: { ok: false, text: res.error! },
+        }));
+      }
+    } finally {
+      setDownloadingImageKey(null);
+    }
+  };
+
   const handleDownloadRecordZip = async (record: PromptHistoryRecord) => {
     if (!record.images || record.images.length < 2 || zipBusyRecordId) return;
     setZipBusyRecordId(record.id);
+    setZipFeedbackByRecordId((prev) => {
+      const next = { ...prev };
+      delete next[record.id];
+      return next;
+    });
     try {
       const cleanTopic = (record.draft.topic || 'series').trim().slice(0, 20) || 'series';
-      await downloadImagesAsZip({
+      const res = await downloadImagesAsZip({
         items: record.images.map((img, idx) => ({
           imageUrl: img.imageUrl,
           label: img.variationLabel || `第${idx + 1}张`,
         })),
         zipName: `drawnote-${cleanTopic}-${record.images.length}张.zip`,
       });
+      setZipFeedbackByRecordId((prev) => ({
+        ...prev,
+        [record.id]: res.ok
+          ? { ok: true, text: `已打包下载 ${res.count} 张图片` }
+          : { ok: false, text: res.error || '未能打包下载图片，请尝试单张下载。' },
+      }));
+      window.setTimeout(() => {
+        setZipFeedbackByRecordId((prev) => {
+          const next = { ...prev };
+          delete next[record.id];
+          return next;
+        });
+      }, 3600);
     } finally {
       setZipBusyRecordId(null);
+    }
+  };
+
+  const handleSyncPendingOrder = async (orderNo: string) => {
+    if (syncingOrderNo) return;
+    setSyncingOrderNo(orderNo);
+    setOrderSyncFeedback(null);
+    try {
+      const res = await fetch(`/api/payments/orders/${encodeURIComponent(orderNo)}/sync`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: userAuthToken ? { Authorization: `Bearer ${userAuthToken}` } : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setOrderSyncFeedback({
+          orderNo,
+          ok: false,
+          message: data.message || '查询订单状态失败，请稍后重试。',
+        });
+        return;
+      }
+      if (data.order) {
+        const nextOrder = data.order as PaymentOrderRecord;
+        setPaymentOrders((prev) =>
+          prev.map((item) => (item.orderNo === nextOrder.orderNo ? nextOrder : item))
+        );
+        if (nextOrder.status === 'paid') {
+          if (data.quota) {
+            onQuotaUpdated?.(data.quota as ServerUserQuota);
+          }
+          setOrderSyncFeedback({
+            orderNo,
+            ok: true,
+            message: data.message || `支付已确认，+${nextOrder.credits} 积分已到账。`,
+          });
+        } else {
+          setOrderSyncFeedback({
+            orderNo,
+            ok: false,
+            message: data.message || '支付宝尚未返回付款确认，请稍后再刷新。',
+          });
+        }
+      }
+    } catch {
+      setOrderSyncFeedback({
+        orderNo,
+        ok: false,
+        message: '网络请求异常，未能查询订单到账状态。',
+      });
+    } finally {
+      setSyncingOrderNo(null);
     }
   };
 
@@ -724,21 +802,47 @@ export function AccountView({
                         {item.promptText}
                       </p>
 
+                      {zipFeedbackByRecordId[item.id] && (
+                        <p
+                          role="status"
+                          className={`mt-2 text-right text-xs font-medium ${
+                            zipFeedbackByRecordId[item.id].ok
+                              ? 'text-[var(--green)]'
+                              : 'text-[var(--seal)]'
+                          }`}
+                        >
+                          {zipFeedbackByRecordId[item.id].text}
+                        </p>
+                      )}
+
                       <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
                         {item.type === 'image' && displayedImageUrl && (
-                          <a
-                            href={displayedImageUrl}
-                            download={`handraw-${item.id}-${activeIdx + 1}.png`}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)]"
+                          <button
+                            type="button"
+                            disabled={downloadingImageKey === `${item.id}_${activeIdx}`}
+                            onClick={() =>
+                              void handleDownloadTaskImage(item, displayedImageUrl, activeIdx)
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
                           >
-                            <Download className="h-3.5 w-3.5" />
-                            <span>{multiImages ? '下载当前张' : '下载图片'}</span>
-                          </a>
+                            {downloadingImageKey === `${item.id}_${activeIdx}` ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              {downloadingImageKey === `${item.id}_${activeIdx}`
+                                ? '下载中…'
+                                : multiImages
+                                ? '下载当前张'
+                                : '下载图片'}
+                            </span>
+                          </button>
                         )}
                         {multiImages && (
                           <button
                             type="button"
-                            onClick={() => handleDownloadRecordZip(item)}
+                            onClick={() => void handleDownloadRecordZip(item)}
                             disabled={zipBusyRecordId === item.id}
                             className="inline-flex cursor-pointer items-center gap-1.5 rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
                           >
@@ -919,15 +1023,37 @@ export function AccountView({
                             <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>重命名</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteTemplate(tpl.id)}
-                            aria-label={`删除 ${tpl.name}`}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[#e7c3be] bg-[var(--paper)] px-2.5 py-1.5 text-xs font-medium text-[#9e3124] hover:bg-[#fdf4f3]"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>删除</span>
-                          </button>
+                          {confirmDeleteTemplateId === tpl.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteTemplateId(null);
+                                  onDeleteTemplate(tpl.id);
+                                }}
+                                className="cursor-pointer rounded-[4px] bg-[#9e3124] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#7d241a]"
+                              >
+                                确认删除
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTemplateId(null)}
+                                className="cursor-pointer rounded-[4px] border border-[var(--border)] bg-[var(--paper)] px-2 py-1.5 text-xs text-[var(--ink-soft)] hover:border-[var(--ink)]"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteTemplateId(tpl.id)}
+                              aria-label={`删除 ${tpl.name}`}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[#e7c3be] bg-[var(--paper)] px-2.5 py-1.5 text-xs font-medium text-[#9e3124] hover:bg-[#fdf4f3]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>删除</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onApplyTemplate(tpl)}
@@ -1030,41 +1156,80 @@ export function AccountView({
                   </p>
                 ) : (
                   <div className="mt-2.5 divide-y divide-[var(--border)] rounded-[4px] border border-[var(--border)] bg-[var(--bg)]">
-                    {paymentOrders.slice(0, 12).map((order) => (
-                      <div
-                        key={order.orderNo}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-semibold text-[var(--ink)]">
-                              {order.planName}（+{order.credits} 积分）
-                            </span>
-                            <span
-                              className={`text-[11px] font-semibold ${
-                                order.status === 'paid'
-                                  ? 'text-[var(--green)]'
-                                  : order.status === 'pending'
-                                  ? 'text-[#9a6310]'
-                                  : 'text-[var(--muted)]'
+                    {paymentOrders.slice(0, 12).map((order) => {
+                      const isSyncingThis = syncingOrderNo === order.orderNo;
+                      const syncFeedback =
+                        orderSyncFeedback?.orderNo === order.orderNo ? orderSyncFeedback : null;
+                      return (
+                        <div key={order.orderNo} className="px-3.5 py-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-[var(--ink)]">
+                                  {order.planName}（+{order.credits} 积分）
+                                </span>
+                                <span
+                                  className={`text-[11px] font-semibold ${
+                                    order.status === 'paid'
+                                      ? 'text-[var(--green)]'
+                                      : order.status === 'pending'
+                                      ? 'text-[#9a6310]'
+                                      : 'text-[var(--muted)]'
+                                  }`}
+                                >
+                                  {order.status === 'paid'
+                                    ? '已支付 · 已到账'
+                                    : order.status === 'pending'
+                                    ? '待付款'
+                                    : '已关闭'}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
+                                {order.orderNo} · {order.paidAt || order.createdAt}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2.5">
+                              {order.status === 'pending' && order.mode === 'demo' && onResumePendingOrder && (
+                                <button
+                                  type="button"
+                                  onClick={() => onResumePendingOrder(order.orderNo)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] bg-[#1677FF] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0e62db]"
+                                >
+                                  <span>继续支付</span>
+                                </button>
+                              )}
+                              {order.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(syncingOrderNo)}
+                                  onClick={() => void handleSyncPendingOrder(order.orderNo)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[var(--border-strong)] bg-[var(--paper)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--ink)] disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`h-3 w-3 ${isSyncingThis ? 'animate-spin' : ''}`}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{isSyncingThis ? '核验中…' : '刷新到账状态'}</span>
+                                </button>
+                              )}
+                              <span className="font-tabular font-semibold text-[#1677FF]">
+                                ¥{order.priceYuan}
+                              </span>
+                            </div>
+                          </div>
+                          {syncFeedback && (
+                            <p
+                              role="status"
+                              className={`mt-1.5 text-[11px] font-medium ${
+                                syncFeedback.ok ? 'text-[var(--green)]' : 'text-[var(--seal)]'
                               }`}
                             >
-                              {order.status === 'paid'
-                                ? '已支付 · 已到账'
-                                : order.status === 'pending'
-                                ? '待付款'
-                                : '已关闭'}
-                            </span>
-                          </div>
-                          <p className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
-                            {order.orderNo} · {order.paidAt || order.createdAt}
-                          </p>
+                              {syncFeedback.message}
+                            </p>
+                          )}
                         </div>
-                        <span className="font-tabular font-semibold text-[#1677FF]">
-                          ¥{order.priceYuan}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

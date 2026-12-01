@@ -1,10 +1,11 @@
 import { ArrowLeft } from 'lucide-react';
 
 interface PolicyViewProps {
+  defaultFreeCredits?: number;
   onBack: () => void;
 }
 
-export function PolicyView({ onBack }: PolicyViewProps) {
+export function PolicyView({ defaultFreeCredits = 5, onBack }: PolicyViewProps) {
   return (
     <div className="mx-auto max-w-3xl px-5 py-12 md:px-8">
       <button
@@ -34,7 +35,7 @@ export function PolicyView({ onBack }: PolicyViewProps) {
             01. 账号与提示词使用
           </h2>
           <p className="text-sm leading-relaxed text-[var(--ink-soft)]">
-            支持通过账号名一键注册/登录，或通过邮箱验证码登录。登录后的提示词生成功能不设业务次数上限，且不消耗生图额度；系统仅保留必要的频率保护以保障服务稳定。
+            支持使用邮箱 + 密码或手机号 + 密码注册与登录（站点开启邮箱验证时，新邮箱注册需校验一次性验证码）。登录后的提示词生成功能不设业务次数上限，且不消耗生图额度；系统仅保留必要的频率保护以保障服务稳定。
           </p>
         </section>
 
@@ -43,7 +44,7 @@ export function PolicyView({ onBack }: PolicyViewProps) {
             02. 生图额度说明
           </h2>
           <p className="text-sm leading-relaxed text-[var(--ink-soft)]">
-            新账号首次注册即赠送 5 次生图额度，永不过期。站内生图仅在成功出图时扣除 1 次；任务失败或取消将自动退还，且优先消耗赠送额度。
+            新账号首次注册即赠送 {defaultFreeCredits} 次生图额度，永不过期。站内生图仅在成功出图时扣除 1 次；任务失败或取消将自动退还，且优先消耗赠送额度。
           </p>
         </section>
 
@@ -52,7 +53,7 @@ export function PolicyView({ onBack }: PolicyViewProps) {
             03. 数据存储与创作隐私
           </h2>
           <p className="text-sm leading-relaxed text-[var(--ink-soft)]">
-            账号名与邮箱仅用于身份识别与数据隔离。你的创作草稿、提示词记录及作品按账号严格隔离，退出登录不会丢失已保存的额度与记录。
+            邮箱与手机号仅用于身份识别与数据隔离。你的创作草稿、提示词记录及作品按账号严格隔离，退出登录不会丢失已保存的额度与记录。
           </p>
         </section>
 

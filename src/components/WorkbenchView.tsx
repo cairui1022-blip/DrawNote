@@ -43,6 +43,7 @@ import {
   normalizeImageTextMode,
   resolveGenerationCount,
 } from '../utils/imagePromptCompiler';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { LayoutSchematic, StyleArtwork } from './CatalogArtwork';
 import { ImageOverlayStudio } from './ImageOverlayStudio';
 import { VisualPickerModal, type PickerSlot } from './VisualPickerModal';
@@ -217,6 +218,17 @@ export function WorkbenchView({
     draftSnapshot: CreationDraft;
     formatSnapshot: PromptFormat;
   } | null>(null);
+
+  useEffect(() => {
+    if (!templateModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTemplateModal(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [templateModal]);
 
   const controlsPanelRef = useRef<HTMLFormElement>(null);
   const resultPanelRef = useRef<HTMLDivElement>(null);
@@ -964,13 +976,21 @@ export function WorkbenchView({
     setErrorBanner(null);
     activeJobCancelledRef.current = false;
 
+    const submitController = new AbortController();
+    const submitTimeoutId = window.setTimeout(() => submitController.abort(), 20_000);
     try {
       const submitResp = await fetch('/api/images/jobs', {
         method: 'POST',
         credentials: 'same-origin',
         headers: buildAuthHeaders(true),
+        signal: submitController.signal,
         body: JSON.stringify({
-          draft: { ...draft, textMode: generatedImage.textMode ?? activeTextMode, batchCount: 1 },
+          draft: {
+            ...draft,
+            ratio: generatedImage.ratio || draft.ratio,
+            textMode: generatedImage.textMode ?? activeTextMode,
+            batchCount: 1,
+          },
           modelId: selectedImageModel?.id,
           format,
           textMode: generatedImage.textMode ?? activeTextMode,
@@ -985,6 +1005,7 @@ export function WorkbenchView({
           },
         }),
       });
+      window.clearTimeout(submitTimeoutId);
       if (submitResp.status === 401) {
         onRequireLogin?.('登录状态已失效，请重新登录后再单张重绘。');
         return;
@@ -1047,9 +1068,15 @@ export function WorkbenchView({
       onNotify(
         `已重绘「${targetItem.variationLabel || `第 ${frameIndex + 1} 张`}」，其余分镜保持不变`
       );
-    } catch {
-      setErrorBanner({ message: '单张重绘网络异常，请稍后重试。' });
+    } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      setErrorBanner({
+        message: isAbort
+          ? '单张重绘任务提交超时，请检查网络后重试。'
+          : '单张重绘网络异常，请稍后重试。',
+      });
     } finally {
+      window.clearTimeout(submitTimeoutId);
       if (isMountedRef.current) {
         setRegeneratingFrameIndex(null);
       }
@@ -1164,33 +1191,6 @@ export function WorkbenchView({
     };
     onPromptGenerated(record);
     setCopied(false);
-  };
-
-  const copyTextToClipboard = async (text: string): Promise<boolean> => {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall through to legacy execCommand fallback
-      }
-    }
-    try {
-      const textarea = document.createElement('textarea');
-      textarea.value = text;
-      textarea.setAttribute('readonly', 'true');
-      textarea.style.position = 'fixed';
-      textarea.style.top = '-9999px';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      const copiedOk = document.execCommand('copy');
-      document.body.removeChild(textarea);
-      return Boolean(copiedOk);
-    } catch {
-      return false;
-    }
   };
 
   const handleCopyPrompt = async (copyAll = false) => {

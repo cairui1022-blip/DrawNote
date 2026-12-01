@@ -39,6 +39,7 @@ import type {
 interface SkillAdminViewProps {
   adminToken: string;
   skills: StyleItem[];
+  defaultFreeCredits?: number;
   onSkillsUpdated: (nextSkills: StyleItem[]) => void;
   onAvailableImageModelsChanged?: (models: ImageModelPublicConfig[]) => void;
   onPublicSettingsChanged?: (next: PublicSystemSettings) => void;
@@ -85,6 +86,7 @@ description: 1980年代日本昭和夏日复古广告画风，带有清爽汽水
 export function SkillAdminView({
   adminToken,
   skills,
+  defaultFreeCredits = 5,
   onSkillsUpdated,
   onAvailableImageModelsChanged,
   onPublicSettingsChanged,
@@ -113,9 +115,13 @@ export function SkillAdminView({
   const [statusToast, setStatusToast] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [createModalError, setCreateModalError] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [importModalError, setImportModalError] = useState<string | null>(null);
   const [importRaw, setImportRaw] = useState('');
   const [busyAction, setBusyAction] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmDeleteSkillId, setConfirmDeleteSkillId] = useState<string | null>(null);
 
   const [newSkillForm, setNewSkillForm] = useState({
     id: '',
@@ -141,6 +147,24 @@ export function SkillAdminView({
   useEffect(() => {
     setPage(1);
   }, [searchQuery, sourceFilter, sceneFilter, categoryFilter, statusFilter]);
+
+  useEffect(() => {
+    setConfirmDeleteSkillId(null);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!createOpen && !importOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCreateOpen(false);
+        setCreateModalError(null);
+        setImportOpen(false);
+        setImportModalError(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [createOpen, importOpen]);
 
   const filteredSkills = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -309,8 +333,9 @@ export function SkillAdminView({
 
   const handleCreateSkill = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCreateModalError(null);
     if (!newSkillForm.title.trim()) {
-      showToast(false, '请填写风格中文名称。');
+      setCreateModalError('请填写风格中文名称。');
       return;
     }
     setBusyAction(true);
@@ -330,12 +355,13 @@ export function SkillAdminView({
       }
       const data = await res.json();
       if (!res.ok) {
-        showToast(false, data.message || '新建风格 Skill 失败。');
+        setCreateModalError(data.message || '新建风格 Skill 失败。');
         return;
       }
       onSkillsUpdated(data.skills);
       setSelectedId(data.skill.id);
       setCreateOpen(false);
+      setCreateModalError(null);
       setNewSkillForm({
         id: '',
         title: '',
@@ -353,7 +379,7 @@ export function SkillAdminView({
       });
       showToast(true, `已新建自定义风格 Skill「${data.skill.title}」。`);
     } catch {
-      showToast(false, '创建请求异常，请重试。');
+      setCreateModalError('创建请求异常，请重试。');
     } finally {
       setBusyAction(false);
     }
@@ -361,8 +387,9 @@ export function SkillAdminView({
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setImportModalError(null);
     if (!importRaw.trim()) {
-      showToast(false, '请先粘贴 JSON 或 SKILL.md 文本。');
+      setImportModalError('请先粘贴 JSON 或 SKILL.md 文本。');
       return;
     }
     setBusyAction(true);
@@ -378,16 +405,25 @@ export function SkillAdminView({
       }
       const data = await res.json();
       if (!res.ok) {
-        showToast(false, data.message || '导入解析失败。');
+        setImportModalError(data.message || '导入解析失败。');
         return;
       }
       onSkillsUpdated(data.skills);
-      if (data.skills[0]) setSelectedId(data.skills[0].id);
+      const importedTargetId =
+        Array.isArray(data.importedIds) && typeof data.importedIds[0] === 'string'
+          ? data.importedIds[0]
+          : null;
+      const nextSelectId =
+        importedTargetId && data.skills.some((s: StyleItem) => s.id === importedTargetId)
+          ? importedTargetId
+          : data.skills[0]?.id;
+      if (nextSelectId) setSelectedId(nextSelectId);
       setImportOpen(false);
+      setImportModalError(null);
       setImportRaw('');
       showToast(true, `成功导入并合并 ${data.importedCount} 个风格 Skill 配置。`);
     } catch {
-      showToast(false, '导入请求失败，请检查网络。');
+      setImportModalError('导入请求失败，请检查网络。');
     } finally {
       setBusyAction(false);
     }
@@ -395,6 +431,7 @@ export function SkillAdminView({
 
   const handleDeleteSkill = async (skill: StyleItem) => {
     setBusyAction(true);
+    setConfirmDeleteSkillId(null);
     try {
       const res = await fetch(`/api/skills/${encodeURIComponent(skill.id)}`, {
         method: 'DELETE',
@@ -421,6 +458,7 @@ export function SkillAdminView({
 
   const handleResetDefaults = async () => {
     setBusyAction(true);
+    setConfirmReset(false);
     try {
       const res = await fetch('/api/skills/reset', {
         method: 'POST',
@@ -441,7 +479,7 @@ export function SkillAdminView({
       setSelectedId(data.skills[0]?.id ?? 'FA-001');
       showToast(true, `已恢复全部 ${DEFAULT_STYLES.length} 个默认内置风格 Skill 配置（handraw-style 372 + gemskills 170）。`);
     } catch {
-      showToast(false, '重置请求异常。');
+      showToast(false, '重置请求失败。');
     } finally {
       setBusyAction(false);
     }
@@ -498,24 +536,51 @@ export function SkillAdminView({
             <>
               <button
                 type="button"
-                onClick={() => setImportOpen(true)}
+                onClick={() => {
+                  setImportModalError(null);
+                  setImportOpen(true);
+                }}
                 className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border)] bg-white px-3.5 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--green)] hover:bg-[var(--light)]"
               >
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>导入 SKILL.md / JSON</span>
               </button>
+              {confirmReset ? (
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#e7c3be] bg-[#fdf4f3] px-2.5 py-1.5 text-xs">
+                  <span className="font-medium text-[#9e3124]">将清空所有自定义与修改？</span>
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => void handleResetDefaults()}
+                    className="cursor-pointer rounded-lg bg-[#9e3124] px-2.5 py-1 font-semibold text-white hover:bg-[#7d241a] disabled:opacity-50"
+                  >
+                    确认恢复
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(false)}
+                    className="cursor-pointer rounded-lg border border-[var(--border)] bg-white px-2 py-1 text-[var(--ink-soft)] hover:bg-[var(--light)]"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => setConfirmReset(true)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border)] bg-white px-3.5 py-2 text-xs font-medium text-[var(--ink-soft)] hover:bg-[var(--light)] disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>恢复默认库</span>
+                </button>
+              )}
               <button
                 type="button"
-                disabled={busyAction}
-                onClick={handleResetDefaults}
-                className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--border)] bg-white px-3.5 py-2 text-xs font-medium text-[var(--ink-soft)] hover:bg-[var(--light)] disabled:opacity-50"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>恢复默认库</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateOpen(true)}
+                onClick={() => {
+                  setCreateModalError(null);
+                  setCreateOpen(true);
+                }}
                 className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--green)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--green-hover)]"
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -617,6 +682,7 @@ export function SkillAdminView({
       ) : adminSection === 'image-models' ? (
         <ImageModelsAdminPanel
           adminToken={adminToken}
+          defaultFreeCredits={defaultFreeCredits}
           onAvailableModelsChanged={(next) => onAvailableImageModelsChanged?.(next)}
           onAdminUnauthorized={onAdminUnauthorized}
         />
@@ -896,24 +962,49 @@ export function SkillAdminView({
                   </button>
                   <button
                     type="button"
+                    disabled={!formState.enabled}
+                    title={
+                      formState.enabled
+                        ? '带着当前画风进入工作台试用'
+                        : '该风格当前已停用，请先启用后再在工作台试用'
+                    }
                     onClick={() => onTryInWorkbench(formState.id)}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--green)] bg-white px-3 py-1.5 text-xs font-semibold text-[var(--green)] hover:bg-[var(--light)]"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--green)] bg-white px-3 py-1.5 text-xs font-semibold text-[var(--green)] hover:bg-[var(--light)] disabled:cursor-not-allowed disabled:border-[var(--border)] disabled:text-[var(--muted)] disabled:opacity-60 disabled:hover:bg-white"
                   >
-                    <span>在工作台试用</span>
+                    <span>{formState.enabled ? '在工作台试用' : '停用中（不可试用）'}</span>
                     <ArrowUpRight className="h-3.5 w-3.5" />
                   </button>
-                  {!BUILTIN_IDS.has(formState.id) && (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() => handleDeleteSkill(formState)}
-                      aria-label={`删除 ${formState.title}`}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#e7c3be] bg-white px-3 py-1.5 text-xs font-medium text-[#9e3124] hover:bg-[#fdf4f3]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>删除</span>
-                    </button>
-                  )}
+                  {!BUILTIN_IDS.has(formState.id) &&
+                    (confirmDeleteSkillId === formState.id ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() => void handleDeleteSkill(formState)}
+                          className="cursor-pointer rounded-lg bg-[#9e3124] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#7d241a] disabled:opacity-50"
+                        >
+                          确认删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSkillId(null)}
+                          className="cursor-pointer rounded-lg border border-[var(--border)] bg-white px-2 py-1.5 text-xs text-[var(--ink-soft)] hover:bg-[var(--light)]"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() => setConfirmDeleteSkillId(formState.id)}
+                        aria-label={`删除 ${formState.title}`}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#e7c3be] bg-white px-3 py-1.5 text-xs font-medium text-[#9e3124] hover:bg-[#fdf4f3]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>删除</span>
+                      </button>
+                    ))}
                 </div>
               </div>
 
@@ -1411,10 +1502,22 @@ export function SkillAdminView({
                 />
               </div>
 
+              {createModalError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[#e7c3be] bg-[#fdf4f3] px-3.5 py-2.5 text-xs font-medium text-[#9e3124]"
+                >
+                  {createModalError}
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-4">
                 <button
                   type="button"
-                  onClick={() => setCreateOpen(false)}
+                  onClick={() => {
+                    setCreateOpen(false);
+                    setCreateModalError(null);
+                  }}
                   className="cursor-pointer rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-medium text-[var(--ink)] hover:bg-[var(--light)]"
                 >
                   取消
@@ -1481,14 +1584,28 @@ export function SkillAdminView({
                 id="import-raw-textarea"
                 rows={11}
                 value={importRaw}
-                onChange={(e) => setImportRaw(e.target.value)}
+                onChange={(e) => {
+                  setImportRaw(e.target.value);
+                  setImportModalError(null);
+                }}
                 placeholder="粘贴 JSON 对象/数组，或带 --- 前置字段的 SKILL.md 文本…"
                 className="subtle-scroll w-full rounded-xl border border-[var(--border)] bg-[#fafbf8] p-3 font-mono text-xs leading-5 text-[var(--ink)]"
               />
+              {importModalError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[#e7c3be] bg-[#fdf4f3] px-3.5 py-2.5 text-xs font-medium text-[#9e3124]"
+                >
+                  {importModalError}
+                </div>
+              )}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setImportOpen(false)}
+                  onClick={() => {
+                    setImportOpen(false);
+                    setImportModalError(null);
+                  }}
                   className="cursor-pointer rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-medium text-[var(--ink)] hover:bg-[var(--light)]"
                 >
                   取消

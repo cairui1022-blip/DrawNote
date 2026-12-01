@@ -498,7 +498,7 @@ export function SystemSettingsAdminPanel({
               <div>
                 <h2 className="text-sm font-bold text-[var(--ink)]">邮件发信服务（验证码通道）</h2>
                 <p className="text-[11px] text-[var(--muted)]">
-                  配置 SMTP 或 Resend 后即可真实发送 6 位邮箱注册/登录验证码
+                  配置 SMTP 或 Resend 后即可真实发送 6 位邮箱注册验证码
                 </p>
               </div>
             </div>
@@ -614,13 +614,15 @@ export function SystemSettingsAdminPanel({
                       <label className="block space-y-1 text-xs">
                         <span className="flex items-center justify-between font-medium text-[var(--ink-soft)]">
                           <span>SMTP 密码 / 授权码</span>
-                          {settings?.hasSmtpPass && !clearSmtpPass && (
+                          {settings?.hasSmtpPass && (
                             <button
                               type="button"
-                              onClick={() => setClearSmtpPass(true)}
-                              className="cursor-pointer text-[11px] text-[#9e3124] hover:underline"
+                              onClick={() => setClearSmtpPass((prev) => !prev)}
+                              className={`cursor-pointer text-[11px] hover:underline ${
+                                clearSmtpPass ? 'text-[var(--green)]' : 'text-[#9e3124]'
+                              }`}
                             >
-                              清除已存密钥
+                              {clearSmtpPass ? '撤销清除' : '清除已存密钥'}
                             </button>
                           )}
                         </span>
@@ -651,13 +653,15 @@ export function SystemSettingsAdminPanel({
                     <label className="block space-y-1 text-xs">
                       <span className="flex items-center justify-between font-medium text-[var(--ink-soft)]">
                         <span>Resend API Key</span>
-                        {settings?.hasResendApiKey && !clearResendApiKey && (
+                        {settings?.hasResendApiKey && (
                           <button
                             type="button"
-                            onClick={() => setClearResendApiKey(true)}
-                            className="cursor-pointer text-[11px] text-[#9e3124] hover:underline"
+                            onClick={() => setClearResendApiKey((prev) => !prev)}
+                            className={`cursor-pointer text-[11px] hover:underline ${
+                              clearResendApiKey ? 'text-[var(--green)]' : 'text-[#9e3124]'
+                            }`}
                           >
-                            清除已存 Key
+                            {clearResendApiKey ? '撤销清除' : '清除已存 Key'}
                           </button>
                         )}
                       </span>
@@ -814,13 +818,15 @@ export function SystemSettingsAdminPanel({
                 <label className="block space-y-1 text-xs">
                   <span className="flex items-center justify-between font-medium text-[var(--ink-soft)]">
                     <span>应用私钥 (PKCS8 RSA2)</span>
-                    {settings?.hasAlipayPrivateKey && !clearAlipayPrivateKey && (
+                    {settings?.hasAlipayPrivateKey && (
                       <button
                         type="button"
-                        onClick={() => setClearAlipayPrivateKey(true)}
-                        className="cursor-pointer text-[11px] text-[#9e3124] hover:underline"
+                        onClick={() => setClearAlipayPrivateKey((prev) => !prev)}
+                        className={`cursor-pointer text-[11px] hover:underline ${
+                          clearAlipayPrivateKey ? 'text-[var(--green)]' : 'text-[#9e3124]'
+                        }`}
                       >
-                        清除已存私钥
+                        {clearAlipayPrivateKey ? '撤销清除' : '清除已存私钥'}
                       </button>
                     )}
                   </span>
@@ -847,13 +853,15 @@ export function SystemSettingsAdminPanel({
                 <label className="block space-y-1 text-xs">
                   <span className="flex items-center justify-between font-medium text-[var(--ink-soft)]">
                     <span>支付宝公钥 (验签用)</span>
-                    {settings?.hasAlipayPublicKey && !clearAlipayPublicKey && (
+                    {settings?.hasAlipayPublicKey && (
                       <button
                         type="button"
-                        onClick={() => setClearAlipayPublicKey(true)}
-                        className="cursor-pointer text-[11px] text-[#9e3124] hover:underline"
+                        onClick={() => setClearAlipayPublicKey((prev) => !prev)}
+                        className={`cursor-pointer text-[11px] hover:underline ${
+                          clearAlipayPublicKey ? 'text-[var(--green)]' : 'text-[#9e3124]'
+                        }`}
                       >
-                        清除已存公钥
+                        {clearAlipayPublicKey ? '撤销清除' : '清除已存公钥'}
                       </button>
                     )}
                   </span>

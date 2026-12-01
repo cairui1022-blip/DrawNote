@@ -13,6 +13,7 @@ interface AdminConsoleViewProps {
   adminToken: string | null;
   adminUser: AdminUser | null;
   skills: StyleItem[];
+  defaultFreeCredits?: number;
   onAdminAuthenticated: (token: string, user: AdminUser) => void;
   onAdminLogout: () => void;
   onSkillsUpdated: (nextSkills: StyleItem[]) => void;
@@ -26,6 +27,7 @@ export function AdminConsoleView({
   adminToken,
   adminUser,
   skills,
+  defaultFreeCredits = 5,
   onAdminAuthenticated,
   onAdminLogout,
   onSkillsUpdated,
@@ -77,6 +79,23 @@ export function AdminConsoleView({
     };
   }, [adminToken]);
 
+  const closePwModal = () => {
+    setPwModalOpen(false);
+    setCurrentPw('');
+    setNewPw('');
+    setConfirmNewPw('');
+    setPwFeedback(null);
+  };
+
+  useEffect(() => {
+    if (!pwModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closePwModal();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pwModalOpen]);
+
   const handleChangeAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminToken || pwBusy) return;
@@ -99,11 +118,12 @@ export function AdminConsoleView({
         },
         body: JSON.stringify({ currentPassword: currentPw, newPassword: newPw }),
       });
-      if (res.status === 401 && !currentPw) {
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && data?.code === 'ADMIN_UNAUTHORIZED') {
+        closePwModal();
         onAdminLogout();
         return;
       }
-      const data = await res.json();
       if (!res.ok) {
         setPwFeedback({ ok: false, text: data.message || '修改管理员密码失败。' });
         return;
@@ -258,6 +278,7 @@ export function AdminConsoleView({
           <SkillAdminView
             adminToken={adminToken}
             skills={skills}
+            defaultFreeCredits={defaultFreeCredits}
             onSkillsUpdated={onSkillsUpdated}
             onAvailableImageModelsChanged={onAvailableImageModelsChanged}
             onPublicSettingsChanged={onPublicSettingsChanged}
@@ -273,6 +294,9 @@ export function AdminConsoleView({
             aria-modal="true"
             aria-labelledby="admin-pw-modal-title"
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) closePwModal();
+            }}
           >
             <div className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-white p-6 shadow-xl">
               <div className="flex items-center justify-between border-b border-[var(--border)] pb-3">
@@ -281,7 +305,7 @@ export function AdminConsoleView({
                 </h2>
                 <button
                   type="button"
-                  onClick={() => setPwModalOpen(false)}
+                  onClick={closePwModal}
                   aria-label="关闭弹窗"
                   className="cursor-pointer rounded-lg p-1 text-[var(--muted)] hover:bg-[var(--light)] hover:text-[var(--ink)]"
                 >
@@ -297,7 +321,7 @@ export function AdminConsoleView({
                   <div className="flex justify-end">
                     <button
                       type="button"
-                      onClick={() => setPwModalOpen(false)}
+                      onClick={closePwModal}
                       className="cursor-pointer rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-white"
                     >
                       我知道了
@@ -355,7 +379,7 @@ export function AdminConsoleView({
                   <div className="flex justify-end gap-2 pt-1">
                     <button
                       type="button"
-                      onClick={() => setPwModalOpen(false)}
+                      onClick={closePwModal}
                       className="cursor-pointer rounded-xl border border-[var(--border)] px-4 py-2 text-xs font-medium text-[var(--ink-soft)]"
                     >
                       取消

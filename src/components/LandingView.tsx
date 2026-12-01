@@ -32,6 +32,8 @@ interface LandingViewProps {
   isLoggedIn: boolean;
   styles: StyleItem[];
   favoriteStyleIds: string[];
+  defaultFreeCredits?: number;
+  maxBatchCount?: number;
   onToggleFavoriteStyle: (styleId: string) => void;
   onStartCreation: (preset?: {
     styleId?: string;
@@ -85,6 +87,8 @@ export function LandingView({
   isLoggedIn,
   styles,
   favoriteStyleIds,
+  defaultFreeCredits = 5,
+  maxBatchCount = 4,
   onToggleFavoriteStyle,
   onStartCreation,
 }: LandingViewProps) {
@@ -891,7 +895,10 @@ export function LandingView({
               ) : (
                 <div>
                   <h3 className="font-editorial text-lg font-semibold text-[var(--ink)]">
-                    新账号即赠 5 次额度，支持 1–4 张连贯组图直出
+                    {defaultFreeCredits > 0 ? `新账号即赠 ${defaultFreeCredits} 次额度，` : ''}
+                    {maxBatchCount > 1
+                      ? `支持 1–${maxBatchCount} 张连贯组图直出`
+                      : '支持高清插画站内直出'}
                   </h3>
                   <p className="mt-1.5 text-sm leading-relaxed text-[var(--muted)]">
                     内置视觉导演自动对齐角色、场景与图内大字；仅在出图成功时扣次，失败自动退还，赠送额度永久有效。
